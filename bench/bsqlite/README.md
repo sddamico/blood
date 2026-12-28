@@ -65,24 +65,16 @@ Every run must pass all four checks before any timing table or `parity.ok: true`
 `bench/bsqlite/native/` is a standalone Blood package (`bsqlite_bench`) kept out of the root
 `workspace.blood`. It seeds a deterministic 1,000-row, 100-group in-memory table
 `t(id INTEGER PRIMARY KEY, grp INTEGER, v INTEGER, tag TEXT)` (with `idx_t_grp ON t(grp, v)`)
-under `std.sys.MemFs` and exposes nine `pub fn bench_*(mut b: std.perf.Bencher) -> u64`
-benchmarks in `bench.blood`:
-
-- `bench_point_pk_select`
-- `bench_range_scan_1k`
-- `bench_group_by_agg`
-- `bench_win_count_over_page`
-- `bench_win_row_number_part`
-- `bench_win_prefix_sum`
-- `bench_win_sliding_sum_100`
-- `bench_win_range_groups`
-- `bench_win_repeated_spec`
+under `std.sys.MemFs`. The `pub fn bench_*(mut b: std.perf.Bencher) -> u64` benchmarks in
+`bench.blood` read that table, or fill, search and delete from FTS5 and ordinary tables of their
+own. `main.blood`, which `profile` runs, only has the ones that read `t`.
 
 This native harness is `bsqlite`-only (for profiling and relative `-O3` comparisons; it asserts
 non-empty results and calibration-independent checksums, while cross-engine digest parity against
 `libsqlite3` lives in `bench_v2` above). Use `bench/bsqlite/native/run.sh` to stage it alongside
-`std` and `pkg/bsqlite` without editing root `workspace.blood`. Set `STAGE_DIR` (outside `std/`,
-`pkg/bsqlite/`, and `bench/bsqlite/native/`) to reuse both `ws/` and `db/` across repeated runs.
+`std`, `pkg/bsqlite` and `pkg/verify` without editing root `workspace.blood`. Set `STAGE_DIR`
+(outside `std/`, `pkg/bsqlite/`, `pkg/verify/` and `bench/bsqlite/native/`) to reuse both `ws/`
+and `db/` across repeated runs.
 `profile` passes `--release` by default unless `--release`, `--prove`, `--profdata`, or `--static`
 is supplied (`build` likewise omits `--release` when `--dev` is supplied). Bare `--save`/`--compare`
 tags live under `STAGE_DIR/ws/.blood/` (so pass `STAGE_DIR` to persist tags); pass absolute paths

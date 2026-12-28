@@ -1,7 +1,7 @@
 /// Native Blood benchmarks for `pkg/bsqlite` over a deterministic 1,000-row
 /// in-memory table `t(id, grp, v, tag)` (100 groups, `idx_t_grp` on `(grp, v)`),
-/// and over FTS5 tables and row deletes, which build a fresh database per step
-/// because an FTS5 batch is only written out at `COMMIT`.
+/// and over FTS5 tables and row deletes. The fills build a fresh database per
+/// step, because an FTS5 batch is only written out at `COMMIT`.
 namespace bsqlite_bench
 
 priv const SEED_ROWS: i64 = 1000
@@ -250,7 +250,7 @@ priv fn fill(mut db: bsqlite.Database, ddl: str, inserts: [str]) needs { std.sys
     let _ = db.exec("COMMIT")?
 }
 
-priv fn run_fill(mut b: std.perf.Bencher, ddl: str, inserts: [str], after: str) -> u64 {
+priv fn run_fill(mut b: std.perf.Bencher, ddl: str, inserts: [str], after: Option<str>) -> u64 {
     let res: Result<u64, bsqlite.Error> = provide { std.sys.MemFs } {
         try {
             let total: u64 = 0
@@ -258,7 +258,7 @@ priv fn run_fill(mut b: std.perf.Bencher, ddl: str, inserts: [str], after: str) 
                 let db = bsqlite.Database.open_memory_rw()?
                 defer bsqlite.Database.close(move db)
                 fill(mut db, ddl, inserts)?
-                if after.len() != 0 { let _ = db.exec(after)? }
+                if after is .Some(sql) { let _ = db.exec(sql)? }
                 total = std.u64.black_box(db.changes().to_u64())
             }
             total
@@ -274,7 +274,7 @@ priv fn run_fill(mut b: std.perf.Bencher, ddl: str, inserts: [str], after: str) 
 }
 
 pub fn bench_fts5_fill(mut b: std.perf.Bencher) -> u64 {
-    run_fill(mut b, "CREATE VIRTUAL TABLE f USING fts5(x)", ["INSERT INTO f(rowid, x) VALUES(?1, ?2)"], "")
+    run_fill(mut b, "CREATE VIRTUAL TABLE f USING fts5(x)", ["INSERT INTO f(rowid, x) VALUES(?1, ?2)"], .None)
 }
 
 pub fn bench_fts5_fill_in_turn(mut b: std.perf.Bencher) -> u64 {
@@ -282,28 +282,28 @@ pub fn bench_fts5_fill_in_turn(mut b: std.perf.Bencher) -> u64 {
         mut b,
         "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT); CREATE VIRTUAL TABLE f USING fts5(x, content=''); CREATE VIRTUAL TABLE g USING fts5(x, content='')",
         ["INSERT INTO t(id, x) VALUES(?1, ?2)", "INSERT INTO f(rowid, x) VALUES(?1, ?2)", "INSERT INTO g(rowid, x) VALUES(?1, ?2)"],
-        "",
+        .None,
     )
 }
 
 pub fn bench_fts5_fill_then_delete(mut b: std.perf.Bencher) -> u64 {
     run_fill(
         mut b, "CREATE VIRTUAL TABLE f USING fts5(x)", ["INSERT INTO f(rowid, x) VALUES(?1, ?2)"],
-        "BEGIN; DELETE FROM f WHERE rowid BETWEEN 100 AND 200; COMMIT",
+        .Some("BEGIN; DELETE FROM f WHERE rowid BETWEEN 100 AND 200; COMMIT"),
     )
 }
 
 pub fn bench_table_fill(mut b: std.perf.Bencher) -> u64 {
     run_fill(
         mut b, "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT); CREATE INDEX i ON t(x)",
-        ["INSERT INTO t(id, x) VALUES(?1, ?2)"], "",
+        ["INSERT INTO t(id, x) VALUES(?1, ?2)"], .None,
     )
 }
 
 pub fn bench_table_fill_then_delete(mut b: std.perf.Bencher) -> u64 {
     run_fill(
         mut b, "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT); CREATE INDEX i ON t(x)",
-        ["INSERT INTO t(id, x) VALUES(?1, ?2)"], "BEGIN; DELETE FROM t WHERE id % 3 = 0; COMMIT",
+        ["INSERT INTO t(id, x) VALUES(?1, ?2)"], .Some("BEGIN; DELETE FROM t WHERE id % 3 = 0; COMMIT"),
     )
 }
 
