@@ -554,6 +554,7 @@ priv fn pragma_control(mut s: Session, op: PragmaOp, labels: bool, mut out: Outp
             }
             pragma_output(op, [.Int(if s.pager.fast_paths { 1 } else { 0 })], labels, mut out)?
         }
+        .DataVersion => pragma_output(op, [.Int(s.pager.data_version.to_i64())], labels, mut out)?,
         .SecureDelete => pragma_output(op, [.Int(secure_delete_number(s.pager.secure_delete))], labels, mut out)?,
         .SetSecureDelete(setting) => {
             s.pager.secure_delete = setting

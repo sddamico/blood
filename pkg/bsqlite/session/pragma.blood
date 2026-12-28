@@ -41,6 +41,7 @@ enum PragmaOp {
     TrustedSchema, SetTrustedSchema(bool),
     BsqliteFastPaths, SetBsqliteFastPaths(bool),
     SecureDelete, SetSecureDelete(SecureDelete),
+    DataVersion,
 }
 
 fn PragmaOp.writes(op: PragmaOp) -> bool {
@@ -105,6 +106,7 @@ priv fn parse_pragma_inner(sql: [u8]) -> PragmaOp fails { Error } {
         if name_eq(name, "trusted_schema") { return .TrustedSchema }
         if name_eq(name, "bsqlite_fast_paths") { return .BsqliteFastPaths }
         if name_eq(name, "secure_delete") { return .SecureDelete }
+        if name_eq(name, "data_version") { return .DataVersion }
         fail Error.Unsupported
     }
     p.pos += 1
@@ -313,6 +315,7 @@ priv fn pragma_labels(op: PragmaOp) -> Vec<str> {
         .TrustedSchema => ["trusted_schema"],
         .BsqliteFastPaths | .SetBsqliteFastPaths => ["bsqlite_fast_paths"],
         .SecureDelete | .SetSecureDelete => ["secure_delete"],
+        .DataVersion => ["data_version"],
         .SetSynchronous | .SetUserVersion | .SetApplicationId | .SetPageSize | .SetCacheSize |
             .SetFullfsync | .SetTempStore | .SetTrustedSchema => [],
     }

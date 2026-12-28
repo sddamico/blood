@@ -1,0 +1,211 @@
+namespace bsqlite
+
+priv fn dv(mut db: Database) -> i64 needs { std.sys.Fs } fails { Error } { b10e_read_i64(mut db, "PRAGMA data_version")? }
+
+priv fn dv_kept(mut kept: Statement, mut db: Database) -> i64 needs { std.sys.Fs } fails { Error } {
+    if !(kept.step(mut db)? is .Row) { fail Error.Corrupt }
+    let n = match kept.column(0)?.to_owned() { .Int(n) => n, _ => fail Error.Corrupt }
+    kept.reset(mut db)?
+    n
+}
+
+/// A database with a table t(x) in `journal` mode.
+priv fn dv_file(tmp: std.r#test.TempDir, journal: str) -> str needs { std.sys.Fs } fails { Error } {
+    let path = "${std.r#test.TempDir.path(tmp)}/v.db"
+    let db = Database.open_rw(path)?
+    defer Database.close(move db)
+    let _ = db.exec("PRAGMA journal_mode = $journal; CREATE TABLE t(x)")?
+    path
+}
+
+test "data_version stays the same after the connection's own work and changes after another's" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        for journal in ["wal", "delete"] {
+            let tmp = std.r#test.TempDir.with_prefix("data-version")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let path = dv_file(tmp, journal)?
+            let a = Database.open_rw(path)?
+            defer Database.close(move a)
+            let b = Database.open_rw(path)?
+            defer Database.close(move b)
+
+            let own = dv(mut a)?
+            let seen = dv(mut b)?
+            for sql in [
+                "INSERT INTO t VALUES(1)", "BEGIN IMMEDIATE; INSERT INTO t VALUES(2); COMMIT",
+                "PRAGMA user_version = 3", "CREATE TABLE u$own(x)", "VACUUM",
+            ] {
+                let _ = a.exec(sql)?
+                std.test.assert_eq("$journal: own $sql", dv(mut a)?, own)
+                let now = dv(mut b)?
+                std.test.assert_msg(now != seen, "$journal: another's $sql")
+                std.test.assert_eq("$journal: read twice after $sql", dv(mut b)?, now)
+                seen = now
+            }
+            let _ = a.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES(4); ROLLBACK")?
+            std.test.assert_eq("$journal: own rollback", dv(mut a)?, own)
+            std.test.assert_eq("$journal: another's rollback", dv(mut b)?, seen)
+        }
+    }
+}
+
+test "data_version stays the same inside a read transaction" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("data-version")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = dv_file(tmp, "wal")?
+        let a = Database.open_rw(path)?
+        defer Database.close(move a)
+        let b = Database.open_rw(path)?
+        defer Database.close(move b)
+        let before = dv(mut b)?
+        let _ = b.exec("BEGIN; SELECT count(*) FROM t")?
+        let _ = a.exec("INSERT INTO t VALUES(1)")?
+        assert dv(mut b)? == before
+        let _ = b.exec("COMMIT")?
+        assert dv(mut b)? != before
+    }
+}
+
+test "data_version in a write transaction counts what was committed before it began" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        for journal in ["wal", "delete"] {
+            let tmp = std.r#test.TempDir.with_prefix("data-version")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let path = dv_file(tmp, journal)?
+            let a = Database.open_rw(path)?
+            defer Database.close(move a)
+            let b = Database.open_rw(path)?
+            defer Database.close(move b)
+            let before = dv(mut b)?
+            let _ = a.exec("INSERT INTO t VALUES(1)")?
+            let _ = b.exec("BEGIN IMMEDIATE")?
+            let inside = dv(mut b)?
+            std.test.assert_msg(inside != before, journal)
+            let _ = b.exec("INSERT INTO t VALUES(2); COMMIT")?
+            std.test.assert_eq(journal, dv(mut b)?, inside)
+        }
+    }
+}
+
+test "a connection can tell by data_version whether another wrote around its checkpoint" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        for another_writes in [false, true] {
+            let tmp = std.r#test.TempDir.with_prefix("data-version")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let path = dv_file(tmp, "wal")?
+            let a = Database.open_rw(path)?
+            defer Database.close(move a)
+            let b = Database.open_rw(path)?
+            defer Database.close(move b)
+            let _ = a.exec("INSERT INTO t VALUES(1)")?
+            let before = dv(mut a)?
+            let _ = a.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+            if another_writes { let _ = b.exec("INSERT INTO t VALUES(2)")? }
+            let _ = a.exec("BEGIN IMMEDIATE")?
+            let after = dv(mut a)?
+            let _ = a.exec("COMMIT")?
+            assert (after != before) == another_writes
+            assert dv(mut a)? == after
+        }
+    }
+}
+
+test "data_version changes after SQLite commits, not after SQLite reads" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !b8_has_stock() { return }
+        for journal in ["wal", "delete"] {
+            let tmp = std.r#test.TempDir.with_prefix("data-version")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let path = dv_file(tmp, journal)?
+            let db = Database.open_rw(path)?
+            defer Database.close(move db)
+            let before = dv(mut db)?
+            let _ = b8_stock(path, "SELECT count(*) FROM t")?
+            std.test.assert_eq("$journal: SQLite read", dv(mut db)?, before)
+            let _ = b8_stock(path, "INSERT INTO t VALUES(1)")?
+            let after = dv(mut db)?
+            std.test.assert_msg(after != before, "$journal: SQLite wrote")
+            let _ = db.exec("INSERT INTO t VALUES(2)")?
+            std.test.assert_eq("$journal: we wrote after SQLite", dv(mut db)?, after)
+        }
+    }
+}
+
+test "data_version changes when another connection switches to WAL" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !b8_has_stock() { return }
+        let tmp = std.r#test.TempDir.with_prefix("data-version")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = dv_file(tmp, "delete")?
+        let db = Database.open_rw(path)?
+        defer Database.close(move db)
+        let before = dv(mut db)?
+        let _ = b8_stock(path, "PRAGMA journal_mode = wal; INSERT INTO t VALUES(1)")?
+        assert dv(mut db)? != before
+    }
+}
+
+test "data_version changes after another connection truncates the log, and after this one switches to WAL" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("data-version")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = dv_file(tmp, "delete")?
+        let a = Database.open_rw(path)?
+        defer Database.close(move a)
+        let rollback = dv(mut a)?
+        let _ = a.exec("PRAGMA journal_mode = wal; INSERT INTO t VALUES(1)")?
+        let own = dv(mut a)?
+        assert own != rollback
+
+        let b = Database.open_rw(path)?
+        defer Database.close(move b)
+        let before = dv(mut b)?
+        let _ = a.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+        assert dv(mut b)? != before
+        assert dv(mut a)? == own
+    }
+}
+
+test "data_version can be read between the rows of a query, and by a statement kept for it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("data-version")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = dv_file(tmp, "wal")?
+        let a = Database.open_rw(path)?
+        defer Database.close(move a)
+        let b = Database.open_rw(path)?
+        defer Database.close(move b)
+        let _ = a.exec("INSERT INTO t VALUES(1), (2)")?
+
+        let kept = b.prepare("PRAGMA data_version")?
+        let rows = match (try b.prepare("SELECT x FROM t")) {
+            .Ok(st) => move st,
+            .Err(e) => { checked_finish(move kept, mut b)?; fail e }
+        }
+        let read = try {
+            assert kept.column_name(0)?.eq(b"data_version")
+            assert rows.step(mut b)? is .Row
+            let between = dv_kept(mut kept, mut b)?
+            let _ = a.exec("INSERT INTO t VALUES(3)")?
+            assert dv_kept(mut kept, mut b)? == between
+            rows.reset(mut b)?
+            assert dv_kept(mut kept, mut b)? != between
+        }
+        let ended = try checked_finish(move rows, mut b)
+        checked_finish(move kept, mut b)?
+        ended?
+        read?
+    }
+}
+
+test "data_version ends the statement that deferred foreign keys, as every read does" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/dv.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(x); PRAGMA defer_foreign_keys = on")?
+        assert b10e_read_i64(mut db, "PRAGMA defer_foreign_keys")? == 1
+        let _ = db.exec("PRAGMA data_version")?
+        assert b10e_read_i64(mut db, "PRAGMA defer_foreign_keys")? == 0
+    }
+}
