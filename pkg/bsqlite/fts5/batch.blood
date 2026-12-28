@@ -10,25 +10,29 @@ priv struct FtsSetup {
     priv cfg: FtsConfig,
 }
 
+/// Rows inserted into one table or deleted from it, which become one segment.
 priv struct FtsBatch {
-    priv slot: u64 = 0,
-    priv setup: Option<Box<FtsSetup>> = .None,
-    priv avg: FtsAvg = FtsAvg { n_row: 0, sums: [] },
-    priv terms: FtsTerms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u32>(default_hash_key()) },
+    /// The table's index in `Schema.fts`.
+    priv slot: u64,
+    priv setup: Box<FtsSetup>,
+    priv avg: FtsAvg,
+    priv terms: FtsTerms,
     priv bytes: u64 = 0,
 }
 
+/// The size of a table's batch before a statement, all zero if it had none.
 priv struct FtsMark {
-    priv bytes: u64,
-    priv keys: u64,
-    priv posts: u64,
-    priv avg: FtsAvg,
+    priv slot: u64,
+    priv bytes: u64 = 0,
+    priv keys: u64 = 0,
+    priv posts: u64 = 0,
+    priv avg: FtsAvg = FtsAvg { n_row: 0, sums: [] },
 }
 
 /// Lifecycle of deferred FTS5 insert/delete batching within one write statement.
 /// Separating `Eligible` from `Active` ensures non-DML statements that call
 /// `begin_statement` without `fts_begin_dml` (such as `DROP TABLE` firing FK
-/// cascade triggers) never append into `prior` without a rollback `mark`.
+/// cascade triggers) never add to a batch without a rollback `mark`.
 @derive(Copy, Eq)
 priv enum FtsBatchPhase {
     Off,
@@ -36,14 +40,21 @@ priv enum FtsBatchPhase {
     Active,
 }
 
-/// A statement appends directly to prior. If it spills, hold the first
-/// batch until the pager releases the statement mark. Only that batch can
-/// include rows accepted before this statement.
+/// The FTS5 rows of this transaction that aren't in a segment yet, with one
+/// batch per table. A statement adds to one of them at most, so undoing it
+/// takes one mark.
 priv struct FtsPending {
-    priv prior: FtsBatch = FtsBatch {},
-    priv mark: Option<FtsMark> = .None,
-    priv saved: Option<Box<FtsBatch>> = .None,
+    priv batches: Vec<FtsBatch> = [],
     priv batch: FtsBatchPhase = .Off,
+    priv mark: Option<FtsMark> = .None,
+    /// Batches with rows from before the current statement, which it wrote
+    /// out. They come back if the pager undoes the statement.
+    priv saved: Vec<FtsBatch> = [],
+}
+
+priv fn fts_batch_index(f: FtsPending, slot: u64) -> Option<u64> {
+    for i in 0..f.batches.len() { if f.batches[i].slot == slot { return .Some(i) } }
+    .None
 }
 
 /// Whether a row with rowid `id` can go into batch `b`, which becomes one
@@ -58,32 +69,64 @@ priv fn fts_joins_batch(ft: FtsTable, b: FtsBatch, id: i64) -> bool {
 
 priv fn fts_write_batch(mut p: Pager, cat: Catalog, b: FtsBatch, mut facts: Evidence, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
     if b.bytes == 0 { return }
-    let .Some(ctx_box) = b.setup else { fail .Corrupt }
-    let ctx = ctx_box.view()
+    let ctx = b.setup.view()
     let before = p.mutation
     fts_write_avg(mut p, ctx.sh, b.avg, mut tmp)?
     fts_append_terms(mut p, ctx.sh, ctx.cfg, b.terms, mut tmp)?
     fts_advance_facts(cat, ctx.sh, before, p.mutation, mut facts)
 }
 
-priv fn fts_spill(mut p: Pager, cat: Catalog, mut f: FtsPending, mut facts: Evidence, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
-    fts_write_batch(mut p, cat, f.prior, mut facts, mut tmp)?
-    if f.saved is .None && f.mark is .Some(m) && m.bytes != 0 {
-        f.saved = .Some(Box.new(std.mem.replace(mut f.prior, FtsBatch {})))
-    } else {
-        f.prior = FtsBatch {}
-    }
+/// Insert one row, and keep its terms in `b`.
+priv fn fts_batch_row(
+    mut p: Pager, cat: Catalog, ft: FtsTable, mut b: FtsBatch, row: WriteRow, automatic: bool,
+    mut facts: Evidence, mut tmp: TreeWork,
+) -> i64 needs { std.sys.Fs } fails { Error } {
+    let ctx = b.setup.view()
+    let before = p.mutation
+    let (id, bytes) = fts_insert_row(mut p, ft, ctx.sh, row, automatic, mut b.avg, mut b.terms, mut tmp)?
+    fts_advance_facts(cat, ctx.sh, before, p.mutation, mut facts)
+    b.bytes += bytes
+    id
+}
+
+/// Delete one row, and keep its terms in `b`. Returns whether it existed.
+priv fn fts_batch_delete(
+    mut p: Pager, cat: Catalog, ft: FtsTable, mut b: FtsBatch, id: i64,
+    mut facts: Evidence, mut tmp: TreeWork,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let ctx = b.setup.view()
+    let .Some(cs) = ctx.sh.content else { fail .Corrupt }
+    let before = p.mutation
+    let .Some(bytes) = fts_delete_normal(mut p, ft, ctx.sh, cs, id, mut b.avg, mut b.terms, mut tmp)? else { return false }
+    fts_advance_facts(cat, ctx.sh, before, p.mutation, mut facts)
+    b.bytes += bytes
+    true
+}
+
+/// Write out the batch of one table. Of the batches that a statement fills for
+/// that table, only the first can have rows from before it.
+priv fn fts_spill(mut p: Pager, cat: Catalog, slot: u64, mut f: FtsPending, mut facts: Evidence, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let .Some(i) = fts_batch_index(f, slot) else { return }
+    fts_write_batch(mut p, cat, f.batches[i], mut facts, mut tmp)?
+    let .Some(written) = f.batches.try_remove(i) else { fail Error.Corrupt }
+    if f.saved.len() == 0 && f.mark is .Some(m) && m.bytes != 0 { f.saved.push(move written) }
+}
+
+/// Write out every batch.
+priv fn fts_spill_all(mut p: Pager, cat: Catalog, mut f: FtsPending, mut facts: Evidence, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    for b in f.batches { fts_write_batch(mut p, cat, b, mut facts, mut tmp)? }
+    f.saved = std.mem.replace(mut f.batches, [])
 }
 
 @derive(Copy)
 priv enum FtsBatchKind { Insert, Delete }
 
 // VALUES cannot read the index; SELECT and DELETE spool targets before the
-// write loop, so fts_begin_dml spills any prior batch first. Direct inserts
-// and deletes have no trigger steps; a repeated inserted rowid is refused or
-// starts a new batch (`fts_joins_batch`) and content removal prevents
-// duplicate deleted rowids, so (term, rowid) is unique. Commands, updates,
-// trigger writes and V2 origin accounting stay eager.
+// write loop, so fts_begin_dml spills what they could see first. Direct
+// inserts and deletes have no trigger steps; a repeated inserted rowid is
+// refused or starts a new batch (`fts_joins_batch`) and content removal
+// prevents duplicate deleted rowids, so (term, rowid) is unique. Commands,
+// updates, trigger writes and V2 origin accounting stay eager.
 priv fn fts_batch_slot(cat: Catalog, prog: Program) -> Option<u64> fails { Error } {
     match prog.body {
         .Insert(ins) => {
@@ -113,54 +156,121 @@ priv fn fts_batch_slot(cat: Catalog, prog: Program) -> Option<u64> fails { Error
     }
 }
 
+/// Whether a statement can neither see nor change what the batches hold: it
+/// writes to an ordinary table, no trigger can run, and it reads only ordinary
+/// tables. Say no to anything that takes a closer look, such as a `WITH`.
+priv fn fts_leaves_batches(cat: Catalog, prog: Program) -> bool {
+    if cat.objects is .Some(o) && o.triggers.len() != 0 { return false }
+    match prog.body {
+        .Select(_) => false,
+        .Update(m) | .Delete(m) => {
+            if m.returning is .Some(q) && !fts_reads_apart(cat.schema, q) { return false }
+            m.target is .Table && fts_reads_apart(cat.schema, m.query)
+        }
+        .Insert(ins) => {
+            if ins.input is .Select(q) && !fts_reads_apart(cat.schema, q) { return false }
+            if ins.returning is .Some(q) && !fts_reads_apart(cat.schema, q) { return false }
+            for q in ins.tuples.expressions { if !fts_reads_apart(cat.schema, q) { return false } }
+            if ins.upsert is .Some(up) {
+                for arm in up.arms {
+                    if arm.effect is .Assign(_, terms, _) && !fts_reads_apart(cat.schema, terms.arena) { return false }
+                }
+            }
+            ins.target is .Table
+        }
+    }
+}
+
+/// Whether `q` reads only tables that no FTS5 write touches.
+priv fn fts_reads_apart(s: Schema, q: Query) -> bool {
+    if q.ctes.len() != 0 || q.arms.len() != 0 { return false }
+    for sub in q.subqueries { if !fts_names_apart(s, sub.sql) { return false } }
+    for src in q.sources {
+        if src.sql.len != 0 || src.base is .Some || !(src.tvf_kind is .None) { return false }
+        if s.table_index(src.name) is .None || fts_is_shadow(s, src.name) { return false }
+    }
+    true
+}
+
+/// Whether nothing in `sql` has the name of an FTS5 table, one of its shadow
+/// tables or a view. A column that does counts too.
+priv fn fts_names_apart(s: Schema, sql: str) -> bool {
+    let .Ok(tokens) = try tokenize(sql) else { return false }
+    for t in tokens {
+        if !is_ident_token(t) { continue }
+        let name = span_text(sql, t)
+        if s.fts_index(name) is .Some || s.view_index(name) is .Some || fts_is_shadow(s, name) { return false }
+    }
+    true
+}
+
 priv fn fts_begin_dml(mut p: Pager, cat: Catalog, prog: Program, mut f: FtsPending, mut facts: Evidence, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
-    let slot = if f.batch is .Eligible { fts_batch_slot(cat, prog)? } else { Option<u64>.None }
-    f.batch = if slot is .Some { .Active } else { .Off }
-    if !(f.batch is .Active) && f.prior.bytes == 0 { return }
-    f.mark = .Some(FtsMark {
-        bytes: f.prior.bytes, keys: f.prior.terms.ids.len(),
-        posts: f.prior.terms.posts.len(), avg: f.prior.avg.clone(),
+    let target = if f.batch is .Eligible { fts_batch_slot(cat, prog)? } else { Option<u64>.None }
+    f.batch = if target is .Some { .Active } else { .Off }
+    let .Some(slot) = target else {
+        if f.batches.len() != 0 && !fts_leaves_batches(cat, prog) { fts_spill_all(mut p, cat, mut f, mut facts, mut tmp)? }
+        return
+    }
+    let waiting = fts_batch_index(f, slot)
+    f.mark = .Some(match waiting {
+        .None => FtsMark { slot },
+        .Some(i) => FtsMark {
+            slot, bytes: f.batches[i].bytes, keys: f.batches[i].terms.ids.len(),
+            posts: f.batches[i].terms.posts.len(), avg: f.batches[i].avg.clone(),
+        },
     })
-    let reads_db = match prog.body {
-        .Insert(ins) => ins.input is .Select,
+    let reads_batches = match prog.body {
+        .Insert(ins) => ins.input is .Select(q) && !fts_reads_apart(cat.schema, q),
         .Delete => true,
         .Select | .Update => false,
     }
-    if !reads_db && slot is .Some(i) && i == f.prior.slot && !f.prior.terms.delete { return }
-    if f.prior.bytes != 0 { fts_spill(mut p, cat, mut f, mut facts, mut tmp)? }
+    if reads_batches {
+        fts_spill_all(mut p, cat, mut f, mut facts, mut tmp)?
+    } else if waiting is .Some(i) && f.batches[i].terms.delete {
+        // A segment has either rows or deletes.
+        fts_spill(mut p, cat, slot, mut f, mut facts, mut tmp)?
+    }
 }
 
 priv fn fts_finish_statement(mut f: FtsPending, accept: bool) {
     f.batch = .Off
-    // A compile failure can cancel a statement before fts_begin_dml.
-    let .Some(m) = std.mem.replace(mut f.mark, .None) else { return }
-    if accept { f.saved = .None; return }
-    if m.bytes == 0 { f.prior = FtsBatch {}; return }
-    if std.mem.replace(mut f.saved, .None) is .Some(old) { f.prior = old.take() }
-    f.prior.avg = move m.avg
-    f.prior.bytes = m.bytes
-    f.prior.terms.posts.truncate(m.posts)
-    let end = if m.posts == 0 { 0u64 } else { f.prior.terms.posts[m.posts - 1].end.to_u64() }
-    f.prior.terms.positions.truncate(end)
+    // Both are empty if a compile failure cancels a statement before fts_begin_dml.
+    let mark = std.mem.replace(mut f.mark, .None)
+    let saved = std.mem.replace(mut f.saved, [])
+    if accept { return }
+    if mark is .Some(m) && (m.bytes == 0 || saved.len() != 0) && fts_batch_index(f, m.slot) is .Some(i) {
+        // The statement started this batch itself.
+        let _ = f.batches.try_remove(i)
+    }
+    f.batches.append_move(move saved)
+    if mark is .Some(m) && m.bytes != 0 && fts_batch_index(f, m.slot) is .Some(i) { fts_rewind(mut f.batches[i], m) }
+}
+
+/// Take out what a statement added to `b` since `m`.
+priv fn fts_rewind(mut b: FtsBatch, m: FtsMark) {
+    b.avg = m.avg.clone()
+    b.bytes = m.bytes
+    b.terms.posts.truncate(m.posts)
+    let end = if m.posts == 0 { 0u64 } else { b.terms.posts[m.posts - 1].end.to_u64() }
+    b.terms.positions.truncate(end)
     // SecureMap moves its last entry on removal. Pop in reverse so the
     // retained postings keep the same dense term IDs.
-    while f.prior.terms.ids.len() > m.keys {
-        let last = f.prior.terms.ids.len() - 1
-        let key = f.prior.terms.ids.keys_view()[last].clone()
-        let _ = f.prior.terms.ids.remove(key)
+    while b.terms.ids.len() > m.keys {
+        let last = b.terms.ids.len() - 1
+        let key = b.terms.ids.keys_view()[last].clone()
+        let _ = b.terms.ids.remove(key)
     }
 }
 
 /// Materialize before a read, schema change or control boundary. A failed
-/// flush rolls back only its own pages and leaves the batch retryable.
+/// flush rolls back only its own pages and leaves every batch retryable.
 priv fn fts_flush(mut s: Session) needs { std.sys.Fs } fails { Error } {
-    if s.work.fts.prior.bytes == 0 { return }
+    if s.work.fts.batches.len() == 0 { return }
     let boundary = WriteBoundary.Nested(mark_session(mut s, .Statement)?)
     let result = try {
         let .Some(cat) = s.catalog else { fail Error.Corrupt }
-        fts_write_batch(mut s.pager, cat, s.work.fts.prior, mut s.facts, mut s.tree)?
+        fts_spill_all(mut s.pager, cat, mut s.work.fts, mut s.facts, mut s.tree)?
     }
     if result is .Err(e) { cancel_statement(mut s, boundary)?; fail e }
     accept_statement(mut s, boundary)?
-    s.work.fts.prior = FtsBatch {}
 }

@@ -201,25 +201,23 @@ priv fn fts_insert_row(
     (id, bytes)
 }
 
-/// Lazily open shadow specs, config, and averages for the active pending batch.
+/// The index of a table's batch, opened with its shadow specs, config and
+/// averages if it has none yet.
 priv fn fts_ensure_batch(
     mut p: Pager, cat: Catalog, fi: u64, ft: FtsTable, kind: FtsBatchKind,
     mut pending: FtsPending, mut tmp: TreeWork,
-) needs { std.sys.Fs } fails { Error } {
-    if pending.prior.setup is .Some {
-        if pending.prior.slot != fi || pending.prior.terms.delete != (kind is .Delete) {
-            fail .Corrupt
-        }
-        return
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let delete = kind is .Delete
+    if fts_batch_index(pending, fi) is .Some(i) {
+        if pending.batches[i].terms.delete != delete { fail .Corrupt }
+        return i
     }
     let sh = fts_open_shadows_cat(cat, ft)?
     let cfg = fts_read_config(mut p, sh, mut tmp.decode)?
     let avg = fts_read_avg(mut p, sh, ft.cols.len(), mut tmp.decode)?
-    pending.prior.slot = fi
-    pending.prior.avg = move avg
-    pending.prior.setup = .Some(Box.new(FtsSetup { sh, cfg }))
-    pending.prior.terms.ids = std.SecureMap.with_key<Vec<u8>, u32>(p.hash_key)
-    pending.prior.terms.delete = kind is .Delete
+    let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u32>(p.hash_key), delete }
+    pending.batches.push(FtsBatch { slot: fi, setup: Box.new(FtsSetup { sh, cfg }), avg, terms })
+    pending.batches.len() - 1
 }
 
 /// Apply one `INSERT` (normal row insert, `'delete'`, or `'pgsz'` command) to an
@@ -238,18 +236,13 @@ priv fn fts_apply_insert(
     let ncols = ft.cols.len()
     let cmd = if ncols < row.vals.len() { row.vals[ncols].clone() } else { OwnedVal.Null }
     if pending.batch is .Active && cmd is .Null {
-        if pending.prior.bytes != 0 && !fts_joins_batch(ft, pending.prior, row.id) {
-            fts_spill(mut p, cat, mut pending, mut facts, mut tmp)?
+        if fts_batch_index(pending, fi) is .Some(i) && !fts_joins_batch(ft, pending.batches[i], row.id) {
+            fts_spill(mut p, cat, fi, mut pending, mut facts, mut tmp)?
         }
-        fts_ensure_batch(mut p, cat, fi, ft, .Insert, mut pending, mut tmp)?
-        let .Some(ctx_box) = pending.prior.setup else { fail .Corrupt }
-        let ctx = ctx_box.view()
-        let before = p.mutation
-        let (id, bytes) = fts_insert_row(mut p, ft, ctx.sh, row, automatic, mut pending.prior.avg, mut pending.prior.terms, mut tmp)?
-        fts_advance_facts(cat, ctx.sh, before, p.mutation, mut facts)
-        pending.prior.bytes += bytes
-        if pending.prior.bytes >= FTS_BATCH_BYTES {
-            fts_spill(mut p, cat, mut pending, mut facts, mut tmp)?
+        let i = fts_ensure_batch(mut p, cat, fi, ft, .Insert, mut pending, mut tmp)?
+        let id = fts_batch_row(mut p, cat, ft, mut pending.batches[i], row, automatic, mut facts, mut tmp)?
+        if pending.batches[i].bytes >= FTS_BATCH_BYTES {
+            fts_spill(mut p, cat, fi, mut pending, mut facts, mut tmp)?
         }
         return id
     }
@@ -325,21 +318,13 @@ priv fn fts_apply_delete(
     let ft = cat.schema.fts[fi]
     if ft.content is .External | .Contentless { fail Error.Sql { at: 0 } }
     if pending.batch is .Active && ft.content is .Normal {
-        fts_ensure_batch(mut p, cat, fi, ft, .Delete, mut pending, mut tmp)?
-        let .Some(ctx_box) = pending.prior.setup else { fail .Corrupt }
-        let ctx = ctx_box.view()
-        let .Some(cs) = ctx.sh.content else { fail .Corrupt }
-        let before = p.mutation
-        let .Some(bytes) = fts_delete_normal(
-            mut p, ft, ctx.sh, cs, id, mut pending.prior.avg, mut pending.prior.terms, mut tmp,
-        )? else {
-            if pending.prior.bytes == 0 { pending.prior = FtsBatch {} }
+        let i = fts_ensure_batch(mut p, cat, fi, ft, .Delete, mut pending, mut tmp)?
+        if !fts_batch_delete(mut p, cat, ft, mut pending.batches[i], id, mut facts, mut tmp)? {
+            if pending.batches[i].bytes == 0 { let _ = pending.batches.try_remove(i) }
             return false
         }
-        fts_advance_facts(cat, ctx.sh, before, p.mutation, mut facts)
-        pending.prior.bytes += bytes
-        if pending.prior.bytes >= FTS_BATCH_BYTES {
-            fts_spill(mut p, cat, mut pending, mut facts, mut tmp)?
+        if pending.batches[i].bytes >= FTS_BATCH_BYTES {
+            fts_spill(mut p, cat, fi, mut pending, mut facts, mut tmp)?
         }
         return true
     }

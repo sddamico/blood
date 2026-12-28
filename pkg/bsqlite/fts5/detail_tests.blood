@@ -183,6 +183,8 @@ priv struct FtsModel {
     rows: Vec<FtsLiveRow> = [],
     /// Table, word and rowid of each entry that counts.
     hits: Vec<(u64, u64, i64)> = [],
+    /// Rows of `plain`, a table without an index.
+    plain: Vec<i64> = [],
 }
 
 priv fn fts_row_text(words: [u64]) -> str {
@@ -269,6 +271,32 @@ priv fn fts_draw_step(v: FtsVariant, ti: u64, mut m: FtsModel, mut t: std.Tape) 
     FtsStep { sql, refused }
 }
 
+/// Draw one statement for the ordinary table `plain`. One in four of them has
+/// to read what `reads`, table `ti`, holds.
+priv fn fts_draw_plain(reads: str, ti: u64, mut m: FtsModel, mut t: std.Tape) -> FtsStep {
+    let id = t.int_span(-6, 14)
+    let there = m.plain.contains(id)
+    match t.pick(4) {
+        0 => {
+            m.plain = m.plain.filter { x => x != id }
+            FtsStep { sql: "DELETE FROM plain WHERE id = $id", refused: false }
+        }
+        1 => {
+            let gone = m.rowids(ti, 0)
+            m.plain = m.plain.filter { x => !gone.contains(x) }
+            FtsStep { sql: "DELETE FROM plain WHERE id IN (SELECT rowid FROM $reads WHERE $reads MATCH 'a')", refused: false }
+        }
+        2 => {
+            if !there { m.plain.push(id) }
+            FtsStep { sql: "INSERT INTO plain(id) VALUES($id) ON CONFLICT DO UPDATE SET n = n + 1", refused: false }
+        }
+        _ => {
+            if !there { m.plain.push(id) }
+            FtsStep { sql: "INSERT INTO plain(id) VALUES($id)", refused: there }
+        }
+    }
+}
+
 /// Run some statements in `path` with one engine, in and out of transactions.
 priv fn fts_run_phase(
     engine: FtsEngine, path: str, dir: str, tables: [FtsVariant], mut m: FtsModel, mut t: std.Tape,
@@ -297,7 +325,7 @@ priv fn fts_run_phase(
             script.push(FtsStep { sql: "INSERT INTO $name($name, rank) VALUES('merge', ${t.int_span(-4, 4)})", refused: false })
             continue
         }
-        let step = fts_draw_step(tables[ti], ti, mut m, mut t)
+        let step = if t.pick(4) == 0 { fts_draw_plain(name, ti, mut m, mut t) } else { fts_draw_step(tables[ti], ti, mut m, mut t) }
         if engine == .Ours || !step.refused { script.push(move step) }
     }
     if depth != 0 { script.push(FtsStep { sql: "COMMIT", refused: false }) }
@@ -321,6 +349,12 @@ priv fn fts_run_phase(
 
 /// Whether a search for each word finds the rows that the model has.
 priv fn fts_agrees(mut db: Database, tables: [FtsVariant], m: FtsModel, mut t: std.Tape) -> bool needs { std.sys.Fs } fails { Error } {
+    let plain = m.plain.clone()
+    plain.sort()
+    if fts_t_ids(mut db, "SELECT id FROM plain ORDER BY id", [])? != plain {
+        t.show<Vec<i64>>("plain", plain)
+        return false
+    }
     let words = fts_words()
     for ti in 0..tables.len {
         for w in 0..words.len() {
@@ -372,7 +406,7 @@ priv fn fts_detail_trial(mut t: std.Tape) -> bool needs { std.sys.Env, std.sys.F
     let first = t.pick(variants.len())
     let second = (first + 1 + t.pick(variants.len() - 1)) % variants.len()
     let tables: Vec<FtsVariant> = [variants[first].clone(), variants[second].clone()]
-    let sql = "CREATE TABLE src(id INTEGER PRIMARY KEY, x TEXT);"
+    let sql = "CREATE TABLE src(id INTEGER PRIMARY KEY, x TEXT);CREATE TABLE plain(id INTEGER PRIMARY KEY, n INT DEFAULT 0);"
     for v in tables {
         sql.push("CREATE VIRTUAL TABLE ${v.name} USING fts5(x, ${v.options});")
         sql.push("INSERT INTO ${v.name}(${v.name}, rank) VALUES('pgsz', 32);")

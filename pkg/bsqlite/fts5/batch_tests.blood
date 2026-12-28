@@ -40,7 +40,7 @@ test "fts5: inserts stay visible while a shadow reader is parked" {
         let res = try {
             assert st.step(mut db)? == .Row
             fts_t_exec(mut db, "INSERT INTO f VALUES('visible')")?
-            assert db.session.work.fts.prior.bytes == 0
+            assert db.session.work.fts.batches.len() == 0
         }
         checked_finish(move st, mut db)?
         if res is .Err(e) { fail e }
@@ -78,8 +78,8 @@ test "fts5: statement abort after a batch spill retains prior inserts only" {
         fts_t_exec(mut db, "CREATE VIRTUAL TABLE f USING fts5(x); BEGIN; INSERT INTO f VALUES('prior')")?
         let big = OwnedVal.text(fts_batch_large_doc())
         assert (try db.exec_params("INSERT INTO f(rowid,x) VALUES(2,?1),(3,'discard'),(1,'duplicate')", [big])) is .Err(.Constraint)
-        assert db.session.work.fts.prior.avg.n_row == 1
-        assert db.session.work.fts.prior.terms.ids.len() == 1
+        assert db.session.work.fts.batches[0].avg.n_row == 1
+        assert db.session.work.fts.batches[0].terms.ids.len() == 1
         fts_t_exec(mut db, "INSERT INTO f VALUES('after prior'); COMMIT")?
         assert b10e_read_i64(mut db, "SELECT count(*) FROM f WHERE f MATCH 'prior'")? == 2
         assert b10e_read_i64(mut db, "SELECT count(*) FROM f WHERE f MATCH 'term5*'")? == 0
@@ -180,7 +180,7 @@ test "fts5: INSERT SELECT batches rows, spills prior for self-read, and rolls ba
         fts_t_exec(mut db, "BEGIN; INSERT INTO r VALUES('prior')")?
         assert (try db.exec("INSERT INTO r(rowid, x) SELECT id, x FROM bad")) is .Err(.Constraint)
         assert !db.is_poisoned()
-        assert db.session.work.fts.prior.avg.n_row == 1
+        assert db.session.work.fts.batches[0].avg.n_row == 1
         assert (try db.exec("INSERT OR IGNORE INTO r SELECT 'nope'")) is .Err(.Unsupported)
         assert (try db.exec("INSERT INTO r SELECT 'nope' RETURNING rowid")) is .Err(.Unsupported)
         assert !db.is_poisoned()
@@ -222,7 +222,7 @@ test "fts5: INSERT SELECT covers external, contentless, prepared, command, and s
             assert b10e_read_i64(mut db, "SELECT count(*) FROM cd WHERE cd MATCH 'blue'")? == 2
             fts_t_exec(mut db, "BEGIN; INSERT INTO cl(rowid, x) VALUES(4, 'green')")?
             fts_t_exec(mut db, "INSERT INTO cl(cl, rank) SELECT 'pgsz', 64")?
-            assert db.session.work.fts.prior.bytes == 0
+            assert db.session.work.fts.batches.len() == 0
             assert db.session.work.fts.batch is .Off
             fts_t_exec(mut db, "COMMIT")?
             assert b10e_read_i64(mut db, "SELECT v FROM cl_config WHERE k = 'pgsz'")? == 64
@@ -260,13 +260,13 @@ test "fts5: DROP TABLE FK cascade triggers write eagerly and roll back cleanly" 
             )?
             // Row 1 cascades into f1/f2 before row 2 fails RESTRICT; rollback must leave no pending FTS batch.
             assert (try db.exec("DROP TABLE parent")) is .Err(.Constraint)
-            assert db.session.work.fts.prior.bytes == 0
+            assert db.session.work.fts.batches.len() == 0
             assert db.session.work.fts.batch is .Off
             assert b10e_read_i64(mut db, "SELECT count(*) FROM f1 WHERE f1 MATCH 'alpha'")? == 0
             assert b10e_read_i64(mut db, "SELECT count(*) FROM f2 WHERE f2 MATCH 'alpha'")? == 0
             // Succeeding DROP TABLE must write both FTS5 tables eagerly without mixing them into one batch.
             fts_t_exec(mut db, "DELETE FROM guard; DROP TABLE parent")?
-            assert db.session.work.fts.prior.bytes == 0
+            assert db.session.work.fts.batches.len() == 0
             assert db.session.work.fts.batch is .Off
             assert b10e_read_i64(mut db, "SELECT count(*) FROM f1 WHERE f1 MATCH 'alpha'")? == 1
             assert b10e_read_i64(mut db, "SELECT count(*) FROM f1 WHERE f1 MATCH 'beta'")? == 1
@@ -318,10 +318,10 @@ test "fts5: bulk DELETE batches tombstones, spills across modes, and rolls back 
             let dup = try db.exec("INSERT INTO f(rowid, a, b) VALUES(4,'dup','dup')")
             assert dup is .Err(.Constraint)
             assert !db.is_poisoned()
-            assert db.session.work.fts.prior.terms.delete
+            assert db.session.work.fts.batches[0].terms.delete
             // Re-inserting deleted rowid 10 must spill the delete batch first so 10 stays live.
             fts_t_exec(mut db, "INSERT INTO f(rowid, a, b) VALUES(10,'fresh','new')")?
-            assert !db.session.work.fts.prior.terms.delete
+            assert !db.session.work.fts.batches[0].terms.delete
             let fr_q = "SELECT rowid FROM f WHERE f MATCH 'fresh'"
             assert fts_t_rows_eq(fts_t_ids(mut db, fr_q, [])?.view_of(), [10])
             // SAVEPOINT + ROLLBACK TO discards an unflushed delete batch.
@@ -333,8 +333,8 @@ test "fts5: bulk DELETE batches tombstones, spills across modes, and rolls back 
             assert (try db.exec("DELETE FROM f WHERE f MATCH 'kept'")) is .Err(.Unsupported)
             assert (try db.exec("DELETE FROM f RETURNING rowid")) is .Err(.Unsupported)
             assert !db.is_poisoned()
-            assert !db.session.work.fts.prior.terms.delete
-            assert db.session.work.fts.prior.avg.n_row == 3
+            assert !db.session.work.fts.batches[0].terms.delete
+            assert db.session.work.fts.batches[0].avg.n_row == 3
             fts_t_exec(mut db, "COMMIT")?
             // Tokenless-only DELETE still flushes the decremented average row count.
             fts_t_exec(mut db, "INSERT INTO f(rowid, a, b) VALUES(20, NULL, '')")?
@@ -345,13 +345,12 @@ test "fts5: bulk DELETE batches tombstones, spills across modes, and rolls back 
             let _ = db.exec_params("INSERT INTO f(rowid, a, b) VALUES(30, ?1, 'tail')", [big])?
             fts_t_exec(mut db, "INSERT INTO f(rowid, a, b) VALUES(31, 'afterspill', 'tail')")?
             fts_t_exec(mut db, "BEGIN; DELETE FROM f WHERE rowid = 30")?
-            assert db.session.work.fts.prior.bytes == 0
-            assert db.session.work.fts.prior.setup is .None
+            assert db.session.work.fts.batches.len() == 0
             fts_t_exec(mut db, "ROLLBACK")?
             assert b10e_read_i64(mut db, "SELECT count(*) FROM f WHERE f MATCH 'tail'")? == 2
             fts_t_exec(mut db, "BEGIN; DELETE FROM f WHERE rowid >= 30")?
-            assert db.session.work.fts.prior.bytes > 0
-            assert db.session.work.fts.prior.terms.delete
+            assert db.session.work.fts.batches.len() == 1
+            assert db.session.work.fts.batches[0].terms.delete
             fts_t_exec(mut db, "COMMIT")?
             assert b10e_read_i64(mut db, "SELECT count(*) FROM f WHERE f MATCH 'tail'")? == 0
             // Trigger-driven DELETE (including DROP TABLE FK cascade) stays eager.
@@ -360,7 +359,7 @@ test "fts5: bulk DELETE batches tombstones, spills across modes, and rolls back 
             tr_sql.push("DELETE FROM f WHERE rowid = NEW.id; END")
             fts_t_exec(mut db, tr_sql)?
             fts_t_exec(mut db, "BEGIN; INSERT INTO log VALUES(12, 'hi')")?
-            assert db.session.work.fts.prior.bytes == 0
+            assert db.session.work.fts.batches.len() == 0
             fts_t_exec(mut db, "COMMIT")?
             assert b10e_read_i64(mut db, "SELECT count(*) FROM f WHERE f MATCH 'kept'")? == 0
             fts_t_exec(mut db, "PRAGMA foreign_keys = ON")?
@@ -377,12 +376,12 @@ test "fts5: bulk DELETE batches tombstones, spills across modes, and rolls back 
             fts_t_exec(mut db, fc_bad)?
             fts_t_exec(mut db, "INSERT INTO fp VALUES(40),(41); INSERT INTO fc VALUES(40),(41)")?
             assert (try db.exec("BEGIN; DROP TABLE fp")) is .Err(.Constraint)
-            assert db.session.work.fts.prior.bytes == 0
+            assert db.session.work.fts.batches.len() == 0
             fts_t_exec(mut db, "ROLLBACK")?
             assert b10e_read_i64(mut db, "SELECT count(*) FROM f WHERE f MATCH 'gone'")? == 1
             fts_t_exec(mut db, "DROP TRIGGER fcbad")?
             fts_t_exec(mut db, "DROP TABLE fp")?
-            assert db.session.work.fts.prior.bytes == 0
+            assert db.session.work.fts.batches.len() == 0
             assert b10e_read_i64(mut db, "SELECT count(*) FROM f WHERE f MATCH 'gone'")? == 0
             assert b10e_read_i64(mut db, "SELECT count(*) FROM f WHERE f MATCH 'casc'")? == 2
             let ext_ddl = "CREATE VIRTUAL TABLE ext USING fts5(x,content='log',content_rowid='id')"
@@ -470,36 +469,36 @@ test "fts5: two-table triggers stay eager around pending delete batches" {
             )?
             // Aborted nested 2-table trigger restores f1's pending delete batch.
             fts_t_exec(mut db, "DELETE FROM f1 WHERE rowid = 1")?
-            assert db.session.work.fts.prior.bytes > 0
-            assert db.session.work.fts.prior.terms.delete
+            assert db.session.work.fts.batches.len() == 1
+            assert db.session.work.fts.batches[0].terms.delete
             assert (try db.exec("DELETE FROM t1 WHERE id = 2")) is .Err(.Constraint)
-            assert db.session.work.fts.prior.bytes > 0
-            assert db.session.work.fts.prior.terms.delete
+            assert db.session.work.fts.batches.len() == 1
+            assert db.session.work.fts.batches[0].terms.delete
             assert db.session.work.fts.batch is .Off
             // Succeeding nested 2-table trigger spills f1's delete batch and writes eagerly.
             fts_t_exec(mut db, "DELETE FROM t1 WHERE id = 3")?
-            assert db.session.work.fts.prior.bytes == 0
+            assert db.session.work.fts.batches.len() == 0
             assert db.session.work.fts.batch is .Off
             // AFTER INSERT and AFTER UPDATE triggers interleaved with direct f1/f2 deletes.
             fts_t_exec(mut db, "DELETE FROM f1 WHERE rowid = 4; INSERT INTO t1 VALUES (10, 'ten')")?
-            assert db.session.work.fts.prior.bytes == 0
+            assert db.session.work.fts.batches.len() == 0
             let upd = "DELETE FROM f1 WHERE rowid = 5; UPDATE t1 SET x = 'ten2' WHERE id = 10"
             fts_t_exec(mut db, upd)?
-            assert db.session.work.fts.prior.bytes == 0
+            assert db.session.work.fts.batches.len() == 0
             fts_t_exec(mut db, "DELETE FROM f2 WHERE rowid = 5")?
             fts_t_exec(mut db, "INSERT INTO f1(rowid, x) VALUES (5, 're5')")?
             // SAVEPOINT rollback discards both a pending delete and 2-table trigger writes.
             fts_t_exec(mut db, "SAVEPOINT sp; DELETE FROM f1 WHERE rowid = 6")?
             fts_t_exec(mut db, "DELETE FROM t1 WHERE id = 6; ROLLBACK TO sp; RELEASE sp")?
-            assert db.session.work.fts.prior.bytes == 0
+            assert db.session.work.fts.batches.len() == 0
             assert db.session.work.fts.batch is .Off
             // DROP TABLE FK cascade touching f1 and f2 after a pending f1 delete stays eager.
             fts_t_exec(mut db, "DELETE FROM f1 WHERE rowid = 7")?
             assert (try db.exec("DROP TABLE p")) is .Err(.Constraint)
-            assert db.session.work.fts.prior.bytes == 0
+            assert db.session.work.fts.batches.len() == 0
             assert db.session.work.fts.batch is .Off
             fts_t_exec(mut db, "DELETE FROM g; DROP TABLE p")?
-            assert db.session.work.fts.prior.bytes == 0
+            assert db.session.work.fts.batches.len() == 0
             assert db.session.work.fts.batch is .Off
             fts_t_exec(mut db, "COMMIT")?
             let f1_ids = fts_t_ids(mut db, "SELECT rowid FROM f1 ORDER BY rowid", [])?
@@ -528,5 +527,130 @@ test "fts5: two-table triggers stay eager around pending delete batches" {
         let g2 = b8_stock(path, "INSERT INTO f2(f2,rank) VALUES('integrity-check',1); $q2")?
         assert g2.len() > 0
         assert g2 == b8_stock(path, "INSERT INTO f2(f2) VALUES('rebuild'); $q2")?
+    }
+}
+
+/// The segments of each FTS5 table `f` and `g`.
+priv fn fts_batch_segments(mut db: Database) -> str needs { std.sys.Fs } fails { Error } {
+    "${b10e_read_i64(mut db, "SELECT count(DISTINCT segid) FROM f_idx")?} ${b10e_read_i64(mut db, "SELECT count(DISTINCT segid) FROM g_idx")?}"
+}
+
+priv fn fts_batch_two_tables() -> str {
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT UNIQUE, n INT DEFAULT 0); CREATE VIRTUAL TABLE f USING fts5(x); CREATE VIRTUAL TABLE g USING fts5(x, content='', tokenize='trigram', detail=none, columnsize=0)"
+}
+
+test "fts5: tables written in turn get one segment each" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        fts_t_exec(mut db, fts_batch_two_tables())?
+        fts_t_exec(mut db, "BEGIN")?
+        for i in 1i64..=20 {
+            let text = [OwnedVal.Int(i), OwnedVal.text("word$i common")]
+            let _ = db.exec_params("INSERT INTO t(id, x) VALUES(?1, ?2)", text)?
+            let _ = db.exec_params("INSERT INTO f(rowid, x) VALUES(?1, ?2)", text)?
+            let _ = db.exec_params("INSERT INTO g(rowid, x) VALUES(?1, ?2)", text)?
+            fts_t_exec(mut db, "UPDATE t SET n = n + 1 WHERE id < 5; INSERT INTO t(id) VALUES(1) ON CONFLICT DO UPDATE SET n = n + 1")?
+            fts_t_exec(mut db, "INSERT OR REPLACE INTO t(id, x) VALUES(100, 'last'); DELETE FROM t WHERE id = 100")?
+            fts_t_exec(mut db, "UPDATE t SET x = x WHERE id = (SELECT max(id) FROM t WHERE n IN (SELECT n FROM t))")?
+        }
+        assert db.session.work.fts.batches.len() == 2
+        fts_t_exec(mut db, "COMMIT")?
+        assert fts_batch_segments(mut db)? == "1 1"
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM f WHERE f MATCH 'common'")? == 20
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM g WHERE g MATCH 'com AND mon'")? == 20
+        assert b10e_read_i64(mut db, "SELECT n FROM t WHERE id = 1")? == 40
+    }
+}
+
+test "fts5: a failed statement leaves the rows that other tables wait to write" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        fts_t_exec(mut db, fts_batch_two_tables())?
+        fts_t_exec(mut db, "BEGIN; INSERT INTO t(id, x) VALUES(1, 'kept'); INSERT INTO f(rowid, x) VALUES(1, 'kept'); INSERT INTO g(rowid, x) VALUES(1, 'kept')")?
+        assert (try db.exec("INSERT INTO f(rowid, x) VALUES(2, 'gone'), (1, 'gone')")) is .Err(.Constraint)
+        assert (try db.exec("INSERT INTO g(rowid, x) VALUES(2, 'gone'), (NULL, 'gone')")) is .Err(.Mismatch)
+        assert (try db.exec("INSERT INTO t(id, x) VALUES(2, 'gone'), (1, 'gone')")) is .Err(.Constraint)
+        // This one writes the batches out before it fails, and has to take them back.
+        assert (try db.exec("INSERT INTO t(id, x) SELECT rowid, 'kept' FROM f WHERE f MATCH 'kept'")) is .Err(.Constraint)
+        assert db.session.work.fts.batches.len() == 2
+        // A text that fills a batch by itself, next to a row from before the statement.
+        let big = OwnedVal.text(fts_batch_large_doc())
+        assert (try db.exec_params("INSERT INTO f(rowid, x) VALUES(2, ?1), (3, 'gone'), (1, 'gone')", [big])) is .Err(.Constraint)
+        assert db.session.work.fts.batches.len() == 2
+        fts_t_exec(mut db, "INSERT INTO f(rowid, x) VALUES(2, 'after'); INSERT INTO g(rowid, x) VALUES(2, 'after'); COMMIT")?
+        assert fts_batch_segments(mut db)? == "1 1"
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM t")? == 1
+        for (sql, want) in [
+            ("SELECT count(*) FROM f WHERE f MATCH 'kept'", 1i64), ("SELECT count(*) FROM f WHERE f MATCH 'gone'", 0i64),
+            ("SELECT count(*) FROM f WHERE f MATCH 'term5*'", 0i64), ("SELECT count(*) FROM f WHERE f MATCH 'after'", 1i64),
+            ("SELECT count(*) FROM g WHERE g MATCH 'kep'", 1i64), ("SELECT count(*) FROM g WHERE g MATCH 'gon'", 0i64),
+            ("SELECT count(*) FROM g WHERE g MATCH 'aft'", 1i64),
+        ] { std.test.assert_eq(sql, b10e_read_i64(mut db, sql)?, want) }
+    }
+}
+
+test "fts5: a write that reads the index sees the rows that wait" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        fts_t_exec(mut db, fts_batch_two_tables())?
+        fts_t_exec(mut db, "CREATE VIEW v AS SELECT rowid AS id FROM f WHERE f MATCH 'one'")?
+        let id: i64 = 0
+        for sql in [
+            "INSERT INTO t(n) SELECT max(rowid) FROM f WHERE f MATCH 'one'",
+            "INSERT INTO t(n) SELECT max(id) FROM v",
+            "INSERT INTO t(n) WITH c AS (SELECT max(rowid) AS id FROM f WHERE f MATCH 'one') SELECT id FROM c",
+            // One segment for each row so far, and this row's.
+            "INSERT INTO t(n) SELECT count(DISTINCT segid) FROM f_idx",
+        ] {
+            id += 1
+            fts_t_exec(mut db, "BEGIN; INSERT INTO f(rowid, x) VALUES($id, 'one')")?
+            let got = try db.exec(sql)
+            if got is .Err(e) { std.test.fail_msg("$sql: $e") }
+            std.test.assert_eq(sql, b10e_read_i64(mut db, "SELECT n FROM t WHERE id = $id")?, id)
+            fts_t_exec(mut db, "COMMIT")?
+        }
+        fts_t_exec(mut db, "BEGIN; INSERT INTO f(rowid, x) VALUES(9, 'one'); UPDATE t SET n = (SELECT max(rowid) FROM f WHERE f MATCH 'one') WHERE id = 1; COMMIT")?
+        assert b10e_read_i64(mut db, "SELECT n FROM t WHERE id = 1")? == 9
+        fts_t_exec(mut db, "BEGIN; INSERT INTO f(rowid, x) VALUES(3000, 'two'); DELETE FROM t WHERE id IN (SELECT rowid - 2999 FROM f WHERE f MATCH 'two'); COMMIT")?
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM t WHERE id = 1")? == 0
+        let rowid: i64 = 9
+        for query in [
+            "SELECT max(rowid) FROM F WHERE f MATCH 'one'",
+            "SELECT max(rowid) FROM \"f\" WHERE x = 'one'",
+            // One segment for each of the 9 rows so far.
+            "SELECT count(DISTINCT segid) + 3 FROM [f_idx]",
+            "SELECT max(id) FROM v",
+            "SELECT max(id) FROM t WHERE id IN (SELECT id FROM v) OR id = (SELECT max(id) FROM v)",
+        ] {
+            rowid += 1
+            let sql = "UPDATE t SET n = ($query) WHERE id = 2"
+            fts_t_exec(mut db, "INSERT INTO t(id) VALUES($rowid); BEGIN; INSERT INTO f(rowid, x) VALUES($rowid, 'one')")?
+            let got = try db.exec(sql)
+            if got is .Err(e) { std.test.fail_msg("$sql: $e") }
+            fts_t_exec(mut db, "COMMIT")?
+            std.test.assert_eq(sql, b10e_read_i64(mut db, "SELECT n FROM t WHERE id = 2")?, rowid)
+        }
+    }
+}
+
+test "fts5: triggers and savepoints work on rows that wait" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        fts_t_exec(mut db, fts_batch_two_tables())?
+        fts_t_exec(mut db, "BEGIN; INSERT INTO f(rowid, x) VALUES(1, 'one'); INSERT INTO g(rowid, x) VALUES(1, 'one'); SAVEPOINT s")?
+        fts_t_exec(mut db, "INSERT INTO f(rowid, x) VALUES(2, 'two'); INSERT INTO g(rowid, x) VALUES(2, 'two'); INSERT INTO t(id) VALUES(2); ROLLBACK TO s")?
+        fts_t_exec(mut db, "INSERT INTO g(rowid, x) VALUES(3, 'three'); INSERT INTO f(rowid, x) VALUES(3, 'three'); COMMIT")?
+        assert fts_t_rows_eq(fts_t_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'one' UNION SELECT rowid FROM f WHERE f MATCH 't*'", [])?.view_of(), [1, 3])
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM g WHERE g MATCH 'two'")? == 0
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM g WHERE g MATCH 'thr'")? == 1
+
+        fts_t_exec(mut db, "CREATE TRIGGER tr AFTER INSERT ON t BEGIN DELETE FROM f WHERE rowid = new.id; INSERT INTO f(rowid, x) VALUES(new.id, new.x); END")?
+        fts_t_exec(mut db, "BEGIN; INSERT INTO f(rowid, x) VALUES(9, 'direct'); INSERT INTO t(id, x) VALUES(9, 'fired'); INSERT INTO f(rowid, x) VALUES(10, 'direct'); COMMIT")?
+        assert fts_t_rows_eq(fts_t_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'direct'", [])?.view_of(), [10])
+        assert fts_t_rows_eq(fts_t_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'fired'", [])?.view_of(), [9])
     }
 }
