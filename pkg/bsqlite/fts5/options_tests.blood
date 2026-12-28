@@ -22,7 +22,7 @@ priv fn fts_o_lines(mut db: Database, sql: str) -> str needs { std.sys.Fs } fail
 
 test "FTS5 options are taken and refused as in SQLite, and stored the same" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
-        if !fts_t_has_stock_fts5() { return }
+        if !fts_t_stock_takes("x, content='', contentless_delete=1, tokenize='trigram remove_diacritics 1'") { return }
         for args in [
             "x, tokenize='trigram'",
             "x, tokenize=trigram",
@@ -76,7 +76,7 @@ test "FTS5 options are taken and refused as in SQLite, and stored the same" {
                 fts_t_exec(mut db, "DROP TABLE f")?
                 assert db.query(FTS_SCHEMA_ROWS)?.len() == 0
             } else {
-                std.test.assert_msg(ours is .Err(.Sql { .. }), "$ddl: taken, and SQLite refuses it")
+                std.test.assert_msg(ours is .Err(.Sql), "$ddl: taken, and SQLite refuses it")
             }
         }
     }
@@ -120,7 +120,7 @@ priv fn check_fts_tokens(options: str, cfg: FtsTokenizer, texts: [Vec<u8>]) need
 
 test "trigram makes the tokens that SQLite makes" (seed: u64) {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
-        if !fts_t_has_stock_fts5() { return }
+        if !fts_t_stock_takes("x, content='', contentless_delete=1, tokenize='trigram remove_diacritics 1'") { return }
         let texts: Vec<Vec<u8>> = []
         for text in [
             "", "a", "ab", "abc", "abcd", "Hello, World!", "AAAA", "ÀÉÎõü ŁÓDŹ", "ẞßSS", "ǅǆǄ", "東京都庁",
@@ -162,8 +162,7 @@ test "trigram gives every window of three folded characters" {
         while at < text.len() {
             let (cp, next) = fts_decode_utf8(text.view_of(), at)
             at = next
-            let folded = fts_fold_trigram(cp, fold)
-            if folded != 0 { chars.push(folded) }
+            if fts_fold_trigram(cp, fold) is .Some(folded) { chars.push(folded) }
         }
         let i: u64 = 0
         let n: u64 = 0

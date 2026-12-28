@@ -51,10 +51,11 @@ priv fn fts_t_stock_raw(db: str, sql: str) -> str needs { std.sys.Process } fail
     run_stock_sqlite3(db, sql, ["-cmd", ".dbconfig defensive off"])?
 }
 
-priv fn fts_t_has_stock_fts5() -> bool needs { std.sys.Process } {
-    if !b8_has_stock() { return false }
-    let ok = try b8_stock(":memory:", "CREATE VIRTUAL TABLE f USING fts5(x);")
-    ok is .Ok
+priv fn fts_t_has_stock_fts5() -> bool needs { std.sys.Process } { fts_t_stock_takes("x") }
+
+/// Whether the installed SQLite can make an FTS5 table with these arguments.
+priv fn fts_t_stock_takes(args: str) -> bool needs { std.sys.Process } {
+    b8_has_stock() && (try b8_stock(":memory:", "CREATE VIRTUAL TABLE f USING fts5($args);")) is .Ok
 }
 
 

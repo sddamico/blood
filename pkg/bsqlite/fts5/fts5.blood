@@ -113,7 +113,6 @@ priv struct FtsSourcePlan {
     priv bm25_collated_args: Vec<ExprId> = [],
 }
 
-/// The shadow tables of an FTS5 table.
 @derive(Copy, Eq)
 priv enum FtsShadowKind { Data, Idx, Content, Docsize, Config }
 
@@ -569,8 +568,7 @@ priv fn fts_next_trigram(fold: FtsTrigramFold, bytes: [u8], mut i: u64, mut cur:
         if at >= bytes.len { return false }
         let (cp, next) = fts_decode_utf8(bytes, at)
         at = next
-        let folded = fts_fold_trigram(cp, fold)
-        if folded == 0u32 { continue }
+        let .Some(folded) = fts_fold_trigram(cp, fold) else { continue }
         fts_push_utf8_trunc(mut cur, folded)
         n += 1
         if n == 1 { i = at }
@@ -578,22 +576,23 @@ priv fn fts_next_trigram(fold: FtsTrigramFold, bytes: [u8], mut i: u64, mut cur:
     true
 }
 
-/// `cp` as `trigram` indexes it, or `0` for a character that it skips: NUL, and
-/// under `.CaseAndMarks` also a combining mark.
-priv fn fts_fold_trigram(cp: u32, fold: FtsTrigramFold) -> u32 {
+/// `cp` as `trigram` indexes it. It skips NUL, and under `.CaseAndMarks` also a
+/// combining mark.
+priv fn fts_fold_trigram(cp: u32, fold: FtsTrigramFold) -> Option<u32> {
+    if cp == 0u32 { return .None }
     let mode: u8 = match fold {
-        .Exact => return cp,
+        .Exact => return .Some(cp),
         .Case => 0u8,
         .CaseAndMarks => {
-            if fts_is_diacritic(cp) { return 0u32 }
+            if fts_is_diacritic(cp) { return .None }
             2u8
         }
     }
     // The fold tables leave out what `unicode61` never folds, because it
     // separates words there: the iota mark and the circled capitals.
-    if cp == 0x345u32 { return 0x3b9u32 }
-    if cp >= 0x24b6u32 && cp <= 0x24cfu32 { return cp + 26u32 }
-    fts_fold_cp_mode(cp, mode)
+    if cp == 0x345u32 { return .Some(0x3b9u32) }
+    if cp >= 0x24b6u32 && cp <= 0x24cfu32 { return .Some(cp + 26u32) }
+    .Some(fts_fold_cp_mode(cp, mode))
 }
 
 priv fn fts_next_word(remove_diacritics: u8, bytes: [u8], mut i: u64, mut cur: Vec<u8>) -> bool {
