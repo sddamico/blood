@@ -1,5 +1,5 @@
 #!/bin/sh
-# Stage std, pkg/bsqlite, and bench/bsqlite/native into a workspace and run
+# Stage std, pkg/bsqlite, pkg/verify, and bench/bsqlite/native into a workspace and run
 # blood check / bench / profile / build without modifying root workspace.blood.
 #
 # Usage:
@@ -113,7 +113,7 @@ bad_stage=0
 if [ "$BASE/ws" = "$ROOT" ] || [ "$BASE" = "$ROOT" ]; then
     bad_stage=1
 fi
-for src in "$ROOT/std" "$ROOT/pkg/bsqlite" "$SCRIPT_DIR"; do
+for src in "$ROOT/std" "$ROOT/pkg/bsqlite" "$ROOT/pkg/verify" "$SCRIPT_DIR"; do
     case "$BASE" in
         "$src"|"$src"/*) bad_stage=1 ;;
     esac
@@ -235,12 +235,14 @@ done
 
 WS="$BASE/ws"
 USE_DB="$BASE/db"
-rm -rf "$WS/std" "$WS/pkg/bsqlite" "$WS/bench/bsqlite/native"
+rm -rf "$WS/std" "$WS/pkg/bsqlite" "$WS/pkg/verify" "$WS/bench/bsqlite/native"
 mkdir -p "$WS/pkg" "$WS/bench/bsqlite" "$USE_DB"
 cp -R "$ROOT/std" "$WS/std"
 cp -R "$ROOT/pkg/bsqlite" "$WS/pkg/bsqlite"
+# bsqlite's test dependency has to be a member too.
+cp -R "$ROOT/pkg/verify" "$WS/pkg/verify"
 cp -R "$SCRIPT_DIR" "$WS/bench/bsqlite/native"
-printf 'Workspace { members: ["std", "pkg/bsqlite", "bench/bsqlite/native"] }\n' >"$WS/workspace.blood"
+printf 'Workspace { members: ["std", "pkg/bsqlite", "pkg/verify", "bench/bsqlite/native"] }\n' >"$WS/workspace.blood"
 
 cd -- "$WS"
 rc=0

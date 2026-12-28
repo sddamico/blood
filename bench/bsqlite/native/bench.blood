@@ -1,5 +1,7 @@
 /// Native Blood benchmarks for `pkg/bsqlite` over a deterministic 1,000-row
-/// in-memory table `t(id, grp, v, tag)` (100 groups, `idx_t_grp` on `(grp, v)`).
+/// in-memory table `t(id, grp, v, tag)` (100 groups, `idx_t_grp` on `(grp, v)`),
+/// and over FTS5 tables and row deletes, which build a fresh database per step
+/// because an FTS5 batch is only written out at `COMMIT`.
 namespace bsqlite_bench
 
 priv const SEED_ROWS: i64 = 1000
@@ -218,4 +220,112 @@ pub fn bench_win_repeated_spec(mut b: std.perf.Bencher) -> u64 {
         "SELECT id, SUM(v) OVER (PARTITION BY grp ORDER BY v, id), COUNT(*) OVER (PARTITION BY grp ORDER BY v, id), ROW_NUMBER() OVER (PARTITION BY grp ORDER BY v, id) FROM t",
         false,
     )
+}
+
+priv const DOCS: i64 = 500
+
+priv fn doc_text(id: i64) -> str {
+    let words: [str; 8] = ["error", "Session", "archive", "commit", "Page", "rowid", "search", "trail"]
+    let out = std.text.with_capacity(256)
+    let x: u64 = id.to_u64() * 2_654_435_761u64
+    for i in 0u64..24u64 {
+        out.push(words[(x >> i) & 7u64])
+        out.push(" ")
+        out.push("w${(x >> i) % 4_096u64} ")
+    }
+    out
+}
+
+/// Insert `DOCS` documents in one transaction, giving each one to every
+/// statement of `inserts` in turn.
+priv fn fill(mut db: bsqlite.Database, ddl: str, inserts: [str]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(ddl)?
+    let _ = db.exec("BEGIN")?
+    for id in 1i64..=DOCS {
+        let text = doc_text(id)
+        for sql in inserts {
+            let _ = db.exec_params(sql, [.Int(id), bsqlite.OwnedVal.text(text)])?
+        }
+    }
+    let _ = db.exec("COMMIT")?
+}
+
+priv fn run_fill(mut b: std.perf.Bencher, ddl: str, inserts: [str], after: str) -> u64 {
+    let res: Result<u64, bsqlite.Error> = provide { std.sys.MemFs } {
+        try {
+            let total: u64 = 0
+            while b.step() {
+                let db = bsqlite.Database.open_memory_rw()?
+                defer bsqlite.Database.close(move db)
+                fill(mut db, ddl, inserts)?
+                if after.len() != 0 { let _ = db.exec(after)? }
+                total = std.u64.black_box(db.changes().to_u64())
+            }
+            total
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            0u64
+        }
+    }
+}
+
+pub fn bench_fts5_fill(mut b: std.perf.Bencher) -> u64 {
+    run_fill(mut b, "CREATE VIRTUAL TABLE f USING fts5(x)", ["INSERT INTO f(rowid, x) VALUES(?1, ?2)"], "")
+}
+
+pub fn bench_fts5_fill_in_turn(mut b: std.perf.Bencher) -> u64 {
+    run_fill(
+        mut b,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT); CREATE VIRTUAL TABLE f USING fts5(x, content=''); CREATE VIRTUAL TABLE g USING fts5(x, content='')",
+        ["INSERT INTO t(id, x) VALUES(?1, ?2)", "INSERT INTO f(rowid, x) VALUES(?1, ?2)", "INSERT INTO g(rowid, x) VALUES(?1, ?2)"],
+        "",
+    )
+}
+
+pub fn bench_fts5_fill_then_delete(mut b: std.perf.Bencher) -> u64 {
+    run_fill(
+        mut b, "CREATE VIRTUAL TABLE f USING fts5(x)", ["INSERT INTO f(rowid, x) VALUES(?1, ?2)"],
+        "BEGIN; DELETE FROM f WHERE rowid BETWEEN 100 AND 200; COMMIT",
+    )
+}
+
+pub fn bench_table_fill(mut b: std.perf.Bencher) -> u64 {
+    run_fill(
+        mut b, "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT); CREATE INDEX i ON t(x)",
+        ["INSERT INTO t(id, x) VALUES(?1, ?2)"], "",
+    )
+}
+
+pub fn bench_table_fill_then_delete(mut b: std.perf.Bencher) -> u64 {
+    run_fill(
+        mut b, "CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT); CREATE INDEX i ON t(x)",
+        ["INSERT INTO t(id, x) VALUES(?1, ?2)"], "BEGIN; DELETE FROM t WHERE id % 3 = 0; COMMIT",
+    )
+}
+
+pub fn bench_fts5_match(mut b: std.perf.Bencher) -> u64 {
+    let res: Result<u64, bsqlite.Error> = provide { std.sys.MemFs } {
+        try {
+            let db = bsqlite.Database.open_memory_rw()?
+            defer bsqlite.Database.close(move db)
+            fill(mut db, "CREATE VIRTUAL TABLE f USING fts5(x)", ["INSERT INTO f(rowid, x) VALUES(?1, ?2)"])?
+            let hits: u64 = 0
+            while b.step() {
+                hits = std.u64.black_box(db.query("SELECT rowid FROM f WHERE f MATCH 'w1* error'")?.len())
+            }
+            assert hits > 0u64
+            hits
+        }
+    }
+    match res {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            0u64
+        }
+    }
 }
