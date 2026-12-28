@@ -335,7 +335,7 @@ test "slab_check_edit and slab_apply Leaf payload match Raw cell_body across Dir
                 .Direct(begin, same_span, planned) => {
                     assert want
                     let fp = planned
-                    fp.clear = freed is .Cleared
+                    fp.freed = freed
                     if edit is .Remove(s) {
                         slab_remove(mut page, 0, low, usable, ne_width(n.kind), n.count.to_u64(), s.to_u64(), fp)?
                         hits_rem += 1

@@ -1046,7 +1046,7 @@ priv fn slab_insert_gap(mut b: std.bytes.Bytes, base: u64, low: u64, usable: u64
 
 @inline(always) @overflow(wrap)
 priv fn slab_reset_empty_slice(mut dst: [u8], low: u64, usable: u64, fp: FreePlan) {
-    if fp.clear { std.slice.fill(mut dst[low + 12..usable], 0u8) }
+    if fp.freed is .Cleared { std.slice.fill(mut dst[low + 12..usable], 0u8) }
     std.bytes.store_u16_be_slice(mut dst, low + 1, 0)
     std.bytes.store_u16_be_slice(mut dst, low + 3, 0)
     dst[low + 7] = 0
@@ -1094,7 +1094,7 @@ priv fn slab_clear_freed(mut dst: [u8], low: u64, fp: FreePlan) {
 /// freeblock-list walk and store-to-load forwarding stalls on the just-written header.
 @inline(always) @overflow(wrap)
 priv fn slab_apply_free_slice(mut dst: [u8], low: u64, fp: FreePlan) {
-    if fp.clear { slab_clear_freed(mut dst, low, fp) }
+    if fp.freed is .Cleared { slab_clear_freed(mut dst, low, fp) }
     if fp.write_frags { dst[low + 7u64] = fp.frags }
     if fp.size == 0u32 {
         let end = fp.first.to_u64()
@@ -1121,7 +1121,7 @@ priv fn slab_free_and_alloc(mut b: std.bytes.Bytes, base: u64, low: u64, usable:
             let top = fp.first.to_u64()
             if top > usable || gap + 2 + nbyte > top { fail Error.Corrupt }
             let at = top - nbyte
-            if fp.clear { slab_clear_freed(mut dst, low, fp) }
+            if fp.freed is .Cleared { slab_clear_freed(mut dst, low, fp) }
             if fp.write_frags { dst[low + 7u64] = fp.frags }
             std.bytes.store_u16_be_slice(mut dst, low + 1u64, fp.after.to_u16())
             std.bytes.store_u16_be_slice(mut dst, low + 5u64, (if at == MAX_PAGE_SIZE { 0u64 } else { at }).to_u16())
@@ -1144,7 +1144,7 @@ priv fn slab_free_and_alloc(mut b: std.bytes.Bytes, base: u64, low: u64, usable:
     if kind is .SelfUnlink {
         let cur_frags = if fp.write_frags { fp.frags.to_u64() } else { dst[low + 7u64].to_u64() }
         if x >= 4 || cur_frags > MAX_FRAG_FAST || first == link || (link != low + 1 && (link < low + 8 || link + 4 > usable)) { fail Error.Corrupt }
-        if fp.clear { slab_clear_freed(mut dst, low, fp) }
+        if fp.freed is .Cleared { slab_clear_freed(mut dst, low, fp) }
         std.bytes.store_u16_be_slice(mut dst, link, fp.after.to_u16())
         if x != 0 || fp.write_frags { dst[low + 7u64] = (cur_frags + x).to_u8() }
         return first
@@ -1152,7 +1152,7 @@ priv fn slab_free_and_alloc(mut b: std.bytes.Bytes, base: u64, low: u64, usable:
     if x < 4 { fail Error.Corrupt }
     let pos = first + x
     if pos > max_pc || pos < gap + 2 || (first != link && link != low + 1 && (link < low + 8 || link + 4 > usable)) { fail Error.Corrupt }
-    if fp.clear { slab_clear_freed(mut dst, low, fp) }
+    if fp.freed is .Cleared { slab_clear_freed(mut dst, low, fp) }
     if fp.write_frags { dst[low + 7u64] = fp.frags }
     if first != link { std.bytes.store_u16_be_slice(mut dst, link, fp.first.to_u16()) }
     std.bytes.store_u32_be_slice(mut dst, first, (fp.after << 16u32) | x.to_u32())

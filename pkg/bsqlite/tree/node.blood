@@ -1082,12 +1082,12 @@ priv fn decode_plan_alloc(raw: u8) -> PlanAlloc fails { Error } {
 
 /// Pre-validated freeSpace writes produced by ne_check_free.
 /// size == 0 raises content start to `first`; size > 0 links a freeblock there.
-/// `clear` overwrites the bytes that become free with zeros first. The checks
-/// that make a plan leave it off, and whoever applies it sets it.
+/// The checks that make a plan don't know what happens to the freed bytes, so
+/// whoever applies it sets `freed`.
 @derive(Copy)
 priv struct FreePlan {
     pub link: u32, pub first: u32, pub after: u32, pub size: u32, pub frags: u8, pub write_frags: bool,
-    pub alloc_kind: u8 = 0, pub clear: bool = false,
+    pub alloc_kind: u8 = 0, pub freed: FreedCell = .Kept,
 }
 
 @inline

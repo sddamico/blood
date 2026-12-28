@@ -745,7 +745,7 @@ priv fn tr_local_at(mut p: Pager, spec: TreeSpec, at: PageId, t: Ticket, edit: L
 @inline
 priv fn tr_remove_slab_next(mut p: Pager, at: PageId, t: Ticket, n: Node, slot: u32, plan: FreePlan) -> Ticket needs { std.sys.Fs } fails { Error } {
     let fp = plan
-    fp.clear = freed_cell(p) is .Cleared
+    fp.freed = freed_cell(p)
     if at.raw != 1 {
         let fast_s = private_known_slot(p, at, t)
         if fast_s >= 0i64 {
@@ -810,9 +810,9 @@ priv fn tr_apply_check(mut p: Pager, at: PageId, t: Ticket, n: Node, edit: Local
             tr_maybe_materialize(mut p)?
             let permit = permit_page(p, at, .Existing)?
             let w = writable_known(mut p, move permit, t)?
-            let freed = fp
-            freed.clear = freed_cell(p) is .Cleared
-            out_ticket = .Some(edit_slab_page(mut p, move w, at, .Local(n, edit, begin, same_span, freed, src), data)?)
+            let plan = fp
+            plan.freed = freed_cell(p)
+            out_ticket = .Some(edit_slab_page(mut p, move w, at, .Local(n, edit, begin, same_span, plan, src), data)?)
             .Some(true)
         }
         .Fallback => .None
@@ -1012,7 +1012,7 @@ priv fn tr_local_leaf_swap(mut p: Pager, spec: TreeSpec, at: PageId, t: Ticket, 
         if low + 8 > usable || usable > page.len { fail Error.Corrupt }
         slab_check_swap_into(page, low, usable, 8, n.count.to_u64(), n.content.to_u64(), begin, old_len, .Leaf(rowid), payload, cell_len, mut fp)?
     }
-    fp.clear = freed_cell(p) is .Cleared
+    fp.freed = freed_cell(p)
     if kind == SWAP_DIRECT || kind == SWAP_SAME {
         let same = kind == SWAP_SAME
         let fs = private_known_slot(p, at, t)
