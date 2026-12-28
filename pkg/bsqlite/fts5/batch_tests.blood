@@ -563,6 +563,31 @@ test "fts5: tables written in turn get one segment each" {
     }
 }
 
+test "fts5: a table that never waits leaves the rows of the others waiting" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        fts_t_exec(mut db, fts_batch_two_tables())?
+        fts_t_exec(mut db, "CREATE VIRTUAL TABLE d USING fts5(x, content='', contentless_delete=1); INSERT INTO t(id, x) VALUES(1, 'plain'); BEGIN")?
+        for i in 1i64..=20 {
+            fts_t_exec(mut db, "INSERT INTO f(rowid, x) VALUES($i, 'word'); INSERT INTO d(rowid, x) VALUES($i, 'word')")?
+            fts_t_exec(mut db, "INSERT INTO g(rowid, x) SELECT $i, x FROM t")?
+        }
+        assert (try db.exec("INSERT INTO d(rowid, x) VALUES(21, 'gone'), (2, 'gone')")) is .Err(.Constraint)
+        fts_t_exec(mut db, "COMMIT")?
+        assert b10e_read_i64(mut db, "SELECT count(DISTINCT segid) FROM f_idx")? == 1
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM f WHERE f MATCH 'word'")? == 20
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM g WHERE g MATCH 'pla'")? == 20
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM d WHERE d MATCH 'word'")? == 20
+
+        // What a statement reads still counts, and so does a batch of its own table.
+        fts_t_exec(mut db, "BEGIN; INSERT INTO f(rowid, x) VALUES(30, 'later'); INSERT INTO d(rowid, x) SELECT rowid, 'copied' FROM f WHERE f MATCH 'later'")?
+        fts_t_exec(mut db, "INSERT INTO g(rowid, x) VALUES(31, 'late'); INSERT INTO g(g, rowid, x) VALUES('delete', 31, 'late'); COMMIT")?
+        assert fts_t_rows_eq(fts_t_ids(mut db, "SELECT rowid FROM d WHERE d MATCH 'copied'", [])?.view_of(), [30])
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM g WHERE g MATCH 'lat'")? == 0
+    }
+}
+
 test "fts5: a failed statement leaves the rows that other tables wait to write" {
     provide { std.sys.MemFs } {
         let db = Database.open_memory_rw()?

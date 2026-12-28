@@ -61,8 +61,8 @@ priv fn fts_batch_index(f: FtsPending, slot: u64) -> Option<u64> {
 /// segment. A segment can't list a rowid twice under a term, and SQLite takes a
 /// repeated rowid when no shadow table lists the rowids. Such a row starts a new
 /// batch unless its rowid is above all in this one.
-priv fn fts_joins_batch(ft: FtsTable, b: FtsBatch, id: i64) -> bool {
-    if ft.sizes == .Kept || ft.content is .Normal { return true }
+priv fn fts_joins_batch(b: FtsBatch, id: i64) -> bool {
+    if fts_rowid_tree(b.setup.view().sh) is .Some { return true }
     let n = b.terms.posts.len()
     n == 0 || id > b.terms.posts[n - 1].rowid
 }
@@ -112,7 +112,6 @@ priv fn fts_spill(mut p: Pager, cat: Catalog, slot: u64, mut f: FtsPending, mut 
     if f.saved.len() == 0 && f.mark is .Some(m) && m.bytes != 0 { f.saved.push(move written) }
 }
 
-/// Write out every batch.
 priv fn fts_spill_all(mut p: Pager, cat: Catalog, mut f: FtsPending, mut facts: Evidence, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
     for b in f.batches { fts_write_batch(mut p, cat, b, mut facts, mut tmp)? }
     f.saved = std.mem.replace(mut f.batches, [])
@@ -157,9 +156,10 @@ priv fn fts_batch_slot(cat: Catalog, prog: Program) -> Option<u64> fails { Error
 }
 
 /// Whether a statement can neither see nor change what the batches hold: it
-/// writes to an ordinary table, no trigger can run, and it reads only ordinary
-/// tables. Say no to anything that takes a closer look, such as a `WITH`.
-priv fn fts_leaves_batches(cat: Catalog, prog: Program) -> bool {
+/// writes to an ordinary table or inserts into an FTS5 table without a batch, no
+/// trigger can run, and it reads only ordinary tables. Say no to anything that
+/// takes a closer look, such as a `WITH`.
+priv fn fts_leaves_batches(cat: Catalog, prog: Program, f: FtsPending) -> bool fails { Error } {
     if cat.objects is .Some(o) && o.triggers.len() != 0 { return false }
     match prog.body {
         .Select(_) => false,
@@ -176,6 +176,7 @@ priv fn fts_leaves_batches(cat: Catalog, prog: Program) -> bool {
                     if arm.effect is .Assign(_, terms, _) && !fts_reads_apart(cat.schema, terms.arena) { return false }
                 }
             }
+            if ins.target is .Virtual(id) { return fts_batch_index(f, fts_slot(cat, id)?) is .None }
             ins.target is .Table
         }
     }
@@ -208,7 +209,7 @@ priv fn fts_begin_dml(mut p: Pager, cat: Catalog, prog: Program, mut f: FtsPendi
     let target = if f.batch is .Eligible { fts_batch_slot(cat, prog)? } else { Option<u64>.None }
     f.batch = if target is .Some { .Active } else { .Off }
     let .Some(slot) = target else {
-        if f.batches.len() != 0 && !fts_leaves_batches(cat, prog) { fts_spill_all(mut p, cat, mut f, mut facts, mut tmp)? }
+        if f.batches.len() != 0 && !fts_leaves_batches(cat, prog, f)? { fts_spill_all(mut p, cat, mut f, mut facts, mut tmp)? }
         return
     }
     let waiting = fts_batch_index(f, slot)

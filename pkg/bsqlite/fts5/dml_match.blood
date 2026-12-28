@@ -236,7 +236,7 @@ priv fn fts_apply_insert(
     let ncols = ft.cols.len()
     let cmd = if ncols < row.vals.len() { row.vals[ncols].clone() } else { OwnedVal.Null }
     if pending.batch is .Active && cmd is .Null {
-        if fts_batch_index(pending, fi) is .Some(i) && !fts_joins_batch(ft, pending.batches[i], row.id) {
+        if fts_batch_index(pending, fi) is .Some(i) && !fts_joins_batch(pending.batches[i], row.id) {
             fts_spill(mut p, cat, fi, mut pending, mut facts, mut tmp)?
         }
         let i = fts_ensure_batch(mut p, cat, fi, ft, .Insert, mut pending, mut tmp)?
