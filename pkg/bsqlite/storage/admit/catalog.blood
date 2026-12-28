@@ -58,7 +58,7 @@ priv fn writer_catalog_with_bytes(
         tables.push(move table)
     }
     let schema = Schema { tables, indexes, views: [], fts, hash_key }
-    for ft in schema.fts { fts_validate_shadows(schema, ft)? }
+    for ft in schema.fts { let _ = fts_shadow_slots(schema, ft)? }
     for row in rows {
         if !name_eq(text_field(row, 0)?, "view") { continue }
         let name = text_field(row, 1)?

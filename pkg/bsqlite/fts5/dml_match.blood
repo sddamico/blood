@@ -31,40 +31,71 @@ priv fn fts_cmp_doc_tok(a: FtsDocTok, b: FtsDocTok) -> std.Ordering {
     }
 }
 
-priv fn fts_index_column(cfg: FtsTokenizer, raw: [u8], col: u32, mut terms: FtsTerms, mut occs: Vec<FtsDocTok>, mut retained: u64, mut bytes: u64) fails { Error } {
+/// One document whose terms are being collected.
+priv struct FtsDoc {
+    rowid: i64,
+    /// The first of this document's postings in `FtsTerms.posts`.
+    first_post: u64,
+    /// Every token so far. Only `.Full` detail needs them.
+    occs: Vec<FtsDocTok> = [],
+    retained: u64 = 0,
+    /// Added size of the batch. Even a tokenless document changes the averages
+    /// and must be flushed.
+    bytes: u64 = 1,
+}
+
+/// Collect the terms of one column, and return how many tokens it has.
+priv fn fts_index_text(ft: FtsTable, raw: [u8], col: u32, mut doc: FtsDoc, mut terms: FtsTerms) -> u64 fails { Error } {
     let tok: Vec<u8> = []
     let at: u64 = 0
     let pos: u32 = 0
-    while fts_next_token(cfg, raw, mut at, mut tok, mut retained)? {
-        charge(mut retained, 40)?
+    while fts_next_token(ft.tokenizer, raw, mut at, mut tok) {
         let id = match terms.ids.index_of_slice_opt(tok.view_of()) {
             .Some(i) => i,
             .None => {
-                bytes += 12 + tok.len()
-                terms.ids.put(tok.clone(), 0u8)
+                charge(mut doc.retained, 72 + tok.len())?
+                doc.bytes += 12 + tok.len()
+                terms.ids.put(tok.clone(), 0u32)
             }
         }
-        occs.push(FtsDocTok { term: id.to_u32(), col, pos })
+        match ft.detail {
+            .Full => {
+                // The entry, and its bytes in `FtsTerms.positions`.
+                charge(mut doc.retained, 16)?
+                doc.occs.push(FtsDocTok { term: id.to_u32(), col, pos })
+            }
+            .Rowids => if !fts_has_term(terms, id, doc.first_post) {
+                charge(mut doc.retained, 32)?
+                let latest = terms.posts.len().to_u32()
+                terms.ids.with_value_mut(id) { mut newest => newest = latest }
+                terms.posts.push(FtsPosting { term: id.to_u32(), rowid: doc.rowid, end: terms.positions.len().to_u32() })
+                doc.bytes += 2
+            }
+        }
         pos += 1
     }
+    pos.to_u64()
 }
 
-priv fn fts_build_doc_terms(tok_cfg: FtsTokenizer, rowid: i64, vals: [OwnedVal], ncols: u64, mut terms: FtsTerms, mut lens: Vec<u64>) -> u64 fails { Error } {
-    let occs: Vec<FtsDocTok> = []
-    let retained: u64 = 0
-    // Even a tokenless document changes the averages and must be flushed.
-    let bytes: u64 = 1
-    for ci in 0..ncols {
-        let start = occs.len()
-        if ci < vals.len {
+/// Whether term `id` has a posting at or after `first_post`.
+priv fn fts_has_term(terms: FtsTerms, id: u64, first_post: u64) -> bool {
+    let latest = terms.ids.values_view()[id].to_u64()
+    latest >= first_post && latest < terms.posts.len() && terms.posts[latest].term.to_u64() == id
+}
+
+priv fn fts_build_doc_terms(ft: FtsTable, rowid: i64, vals: [OwnedVal], mut terms: FtsTerms, mut lens: Vec<u64>) -> u64 fails { Error } {
+    let doc = FtsDoc { rowid, first_post: terms.posts.len() }
+    for ci in 0..ft.cols.len() {
+        let len: u64 = if ci >= vals.len { 0 } else {
             match vals[ci] {
-                .Text(raw) | .Blob(raw) => fts_index_column(tok_cfg, raw.view_of(), ci.to_u32(), mut terms, mut occs, mut retained, mut bytes)?,
-                .Null => (),
-                _ => fts_index_column(tok_cfg, fts_val_text_bytes(vals[ci]), ci.to_u32(), mut terms, mut occs, mut retained, mut bytes)?,
+                .Text(raw) | .Blob(raw) => fts_index_text(ft, raw.view_of(), ci.to_u32(), mut doc, mut terms)?,
+                .Null => 0,
+                _ => fts_index_text(ft, fts_val_text_bytes(vals[ci]), ci.to_u32(), mut doc, mut terms)?,
             }
         }
-        lens.push(occs.len() - start)
+        lens.push(len)
     }
+    let FtsDoc { occs, retained, bytes, .. } = move doc
     occs.sort_unstable_by(fts_cmp_doc_tok)
     let i: u64 = 0
     while i < occs.len() {
@@ -106,26 +137,34 @@ priv fn fts_next_rowid_spec(mut p: Pager, spec: TreeSpec) -> i64 needs { std.sys
     }
 }
 
+/// The shadow table that lists the rowids of an FTS5 table, if it has one.
+priv fn fts_rowid_tree(sh: FtsShadows) -> Option<view TreeSpec> {
+    if sh.content is .Some(cs) { return .Some(cs) }
+    if sh.docsize is .Some(ds) { return .Some(ds) }
+    .None
+}
+
+/// Whether a shadow table lists rowid `id`. No table can tell when both
+/// `_content` and `_docsize` are missing, and SQLite then takes any rowid.
+priv fn fts_has_row(mut p: Pager, sh: FtsShadows, id: i64, mut d: Decode) -> bool needs { std.sys.Fs } fails { Error } {
+    if sh.docsize is .Some(ds) && fts_rowid_exists(mut p, ds, id, mut d)? { return true }
+    if sh.content is .Some(cs) && fts_rowid_exists(mut p, cs, id, mut d)? { return true }
+    false
+}
+
 priv fn fts_next_rowid(mut p: Pager, sh: FtsShadows) -> i64 needs { std.sys.Fs } fails { Error } {
-    let spec = match sh.content {
-        .Some(cs) => cs,
-        .None => sh.docsize,
-    }
+    // Without a list of the rowids that are there, the caller has to choose one.
+    let .Some(spec) = fts_rowid_tree(sh) else { fail Error.Mismatch }
     fts_next_rowid_spec(mut p, spec)?
 }
 
 priv fn fts_advance_facts(cat: Catalog, sh: FtsShadows, before_rev: Epoch, after_rev: Epoch, mut facts: Evidence) {
-    let content_ok = match sh.content_ti {
-        .Some(ci) => cat.tables[ci].secondaries.len() == 0,
-        .None => true,
+    let slots = sh.slots
+    let all: [Option<u64>; 5] = [.Some(slots.data), .Some(slots.idx), slots.content, slots.docsize, .Some(slots.config)]
+    for slot in all {
+        if slot is .Some(ti) && cat.tables[ti].secondaries.len() != 0 { return }
     }
-    if content_ok &&
-        cat.tables[sh.data_ti].secondaries.len() == 0 &&
-        cat.tables[sh.idx_ti].secondaries.len() == 0 &&
-        cat.tables[sh.docsize_ti].secondaries.len() == 0 &&
-        cat.tables[sh.config_ti].secondaries.len() == 0 {
-        mu_advance(mut facts, cat.epoch, before_rev, after_rev)
-    }
+    mu_advance(mut facts, cat.epoch, before_rev, after_rev)
 }
 
 priv fn fts_insert_row(
@@ -134,14 +173,9 @@ priv fn fts_insert_row(
 ) -> (i64, u64) needs { std.sys.Fs } fails { Error } {
     let ncols = ft.cols.len()
     let id = if automatic { fts_next_rowid(mut p, sh)? } else { row.id }
-    if fts_rowid_exists(mut p, sh.docsize, id, mut tmp.decode)? {
-        fail Error.Constraint
-    }
-    if sh.content is .Some(cs) && fts_rowid_exists(mut p, cs, id, mut tmp.decode)? {
-        fail Error.Constraint
-    }
+    if fts_has_row(mut p, sh, id, mut tmp.decode)? { fail Error.Constraint }
     let lens: Vec<u64> = Vec.with_capacity(ncols)
-    let bytes = fts_build_doc_terms(ft.tokenizer, id, row.vals.view_of(), ncols, mut terms, mut lens)?
+    let bytes = fts_build_doc_terms(ft, id, row.vals.view_of(), mut terms, mut lens)?
     if avg.n_row >= std.i64.MAX.to_u64() { fail Error.Full }
     avg.n_row += 1
     let ci: u64 = 0
@@ -156,12 +190,13 @@ priv fn fts_insert_row(
         let st = fts_read_struct(mut p, sh, mut tmp.decode)?
         if !st.is_v2 || st.origin_cntr == 0 { fail Error.Corrupt }
         if st.origin_cntr > std.i64.MAX.to_u64() { fail Error.Full }
-        fts_add_docsize_cd(mut p, sh.docsize, id, sz_buf.view_of(), st.origin_cntr.to_i64(), mut tmp)?
+        let .Some(ds) = sh.docsize else { fail Error.Corrupt }
+        fts_add_docsize_cd(mut p, ds, id, sz_buf.view_of(), st.origin_cntr.to_i64(), mut tmp)?
     } else {
         if sh.content is .Some(cs) {
             fts_add_content_row(mut p, cs, id, row.vals.view_of(), ncols, mut tmp)?
         }
-        fts_add_blob(mut p, sh.docsize, id, sz_buf.view_of(), mut tmp)?
+        if sh.docsize is .Some(ds) { fts_add_blob(mut p, ds, id, sz_buf.view_of(), mut tmp)? }
     }
     (id, bytes)
 }
@@ -183,7 +218,7 @@ priv fn fts_ensure_batch(
     pending.prior.slot = fi
     pending.prior.avg = move avg
     pending.prior.setup = .Some(Box.new(FtsSetup { sh, cfg }))
-    pending.prior.terms.ids = std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key)
+    pending.prior.terms.ids = std.SecureMap.with_key<Vec<u8>, u32>(p.hash_key)
     pending.prior.terms.delete = kind is .Delete
 }
 
@@ -203,6 +238,9 @@ priv fn fts_apply_insert(
     let ncols = ft.cols.len()
     let cmd = if ncols < row.vals.len() { row.vals[ncols].clone() } else { OwnedVal.Null }
     if pending.batch is .Active && cmd is .Null {
+        if pending.prior.bytes != 0 && !fts_joins_batch(ft, pending.prior, row.id) {
+            fts_spill(mut p, cat, mut pending, mut facts, mut tmp)?
+        }
         fts_ensure_batch(mut p, cat, fi, ft, .Insert, mut pending, mut tmp)?
         let .Some(ctx_box) = pending.prior.setup else { fail .Corrupt }
         let ctx = ctx_box.view()
@@ -221,7 +259,7 @@ priv fn fts_apply_insert(
     let rid: i64 = match cmd {
         .Null => {
             let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
-            let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key) }
+            let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u32>(p.hash_key) }
             let (id, _) = fts_insert_row(mut p, ft, sh, row, automatic, mut avg, mut terms, mut tmp)?
             fts_write_avg(mut p, sh, avg, mut tmp)?
             fts_append_terms(mut p, sh, cfg, terms, mut tmp)?
@@ -242,12 +280,12 @@ priv fn fts_apply_insert(
                 if ft.content is .Normal | .ContentlessDelete { fail Error.Sql { at: 0 } }
                 if !automatic {
                     let id = row.id
-                    if !fts_rowid_exists(mut p, sh.docsize, id, mut tmp.decode)? {
+                    if sh.docsize is .Some(ds) && !fts_rowid_exists(mut p, ds, id, mut tmp.decode)? {
                         fail Error.Corrupt
                     }
                     let lens: Vec<u64> = Vec.with_capacity(ncols)
-                    let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key), delete: true }
-                    let _ = fts_build_doc_terms(ft.tokenizer, id, row.vals.view_of(), ncols, mut terms, mut lens)?
+                    let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u32>(p.hash_key), delete: true }
+                    let _ = fts_build_doc_terms(ft, id, row.vals.view_of(), mut terms, mut lens)?
                     let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
                     if avg.n_row < 1 { fail Error.Corrupt }
                     let ci: u64 = 0
@@ -257,7 +295,7 @@ priv fn fts_apply_insert(
                         ci += 1
                     }
                     avg.n_row -= 1
-                    fts_del_rowid(mut p, sh.docsize, id, mut tmp)?
+                    if sh.docsize is .Some(ds) { fts_del_rowid(mut p, ds, id, mut tmp)? }
                     fts_write_avg(mut p, sh, avg, mut tmp)?
                     fts_append_terms(mut p, sh, cfg, terms, mut tmp)?
                 }
@@ -311,7 +349,8 @@ priv fn fts_apply_delete(
     let before_rev = p.mutation
     match ft.content {
         .ContentlessDelete => {
-            let .Some((sz_raw, origin)) = fts_get_docsize_cd(mut p, sh.docsize, id, mut tmp.decode)? else {
+            let .Some(ds) = sh.docsize else { fail Error.Corrupt }
+            let .Some((sz_raw, origin)) = fts_get_docsize_cd(mut p, ds, id, mut tmp.decode)? else {
                 return false
             }
             let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
@@ -333,13 +372,13 @@ priv fn fts_apply_delete(
                 fts_contentless_delete_origin(mut p, sh, cfg, origin.to_u64(), id, mut tmp)?
                 avg.n_row -= 1
             }
-            fts_del_rowid(mut p, sh.docsize, id, mut tmp)?
+            fts_del_rowid(mut p, ds, id, mut tmp)?
             fts_write_avg(mut p, sh, avg, mut tmp)?
         }
         .Normal => {
             let .Some(cs) = sh.content else { fail Error.Corrupt }
             let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
-            let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key), delete: true }
+            let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u32>(p.hash_key), delete: true }
             if fts_delete_normal(mut p, ft, sh, cs, id, mut avg, mut terms, mut tmp)? is .None {
                 return false
             }
@@ -364,14 +403,14 @@ priv fn fts_delete_normal(
         return .None
     }
     let lens: Vec<u64> = Vec.with_capacity(ncols)
-    let bytes = fts_build_doc_terms(ft.tokenizer, id, vals.view_of(), ncols, mut terms, mut lens)?
+    let bytes = fts_build_doc_terms(ft, id, vals.view_of(), mut terms, mut lens)?
     if avg.n_row < 1 { fail Error.Corrupt }
     for ci in 0..ncols {
         if avg.sums[ci] < lens[ci] { fail Error.Corrupt }
         avg.sums[ci] -= lens[ci]
     }
     avg.n_row -= 1
-    fts_del_rowid(mut p, sh.docsize, id, mut tmp)?
+    if sh.docsize is .Some(ds) { fts_del_rowid(mut p, ds, id, mut tmp)? }
     fts_del_rowid(mut p, cs, id, mut tmp)?
     .Some(bytes)
 }
@@ -400,18 +439,15 @@ priv fn fts_apply_update(
     let cfg = fts_read_config(mut p, sh, mut tmp.decode)?
     if row.id != old_id {
         if !fts_rowid_exists(mut p, cs, old_id, mut tmp.decode)? { return false }
-        if fts_rowid_exists(mut p, sh.docsize, row.id, mut tmp.decode)? ||
-            fts_rowid_exists(mut p, cs, row.id, mut tmp.decode)? {
-            fail Error.Constraint
-        }
+        if fts_has_row(mut p, sh, row.id, mut tmp.decode)? { fail Error.Constraint }
     }
     let before_rev = p.mutation
     let avg = fts_read_avg(mut p, sh, ft.cols.len(), mut tmp.decode)?
-    let del_terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key), delete: true }
+    let del_terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u32>(p.hash_key), delete: true }
     if fts_delete_normal(mut p, ft, sh, cs, old_id, mut avg, mut del_terms, mut tmp)? is .None {
         return false
     }
-    let ins_terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key) }
+    let ins_terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u32>(p.hash_key) }
     let _ = fts_insert_row(mut p, ft, sh, row, false, mut avg, mut ins_terms, mut tmp)?
     fts_write_avg(mut p, sh, avg, mut tmp)?
     // Append deletes before inserts so same-rowid retained tokens stay live.
@@ -566,9 +602,7 @@ priv fn fts_lookup_token(
         has_prev = true
         prev_term = r.term
         prev_rowid = r.rowid
-        // In FTS5 v4, bit 0 marks an override/delete of older segments; an entry
-        // is live whenever its position list is non-empty (e.g. merged UPDATEs).
-        if !r.has_pos { continue }
+        if r.kind == .Deletes { continue }
         let positions: Vec<u64> = []
         if keep_pos {
             let ok = fts_decode_poslist(r.poslist.view_of(), col_filter, want_pos, mut retained, mut positions)?
@@ -836,7 +870,7 @@ priv fn lookup_token_bounded(
             }
             continue
         }
-        let live = cursors[bi].has_pos && win_rowid >= lo
+        let live = cursors[bi].kind != .Deletes && win_rowid >= lo
         if live && (col_filter is .Some) {
             let pos_ret = 0u64
             live = fts_decode_poslist(cursors[bi].poslist.view_of(), col_filter, false, mut pos_ret, mut unused_pos)?
@@ -887,6 +921,12 @@ priv fn lookup_token_bounded(
     best
 }
 
+/// Whether an index without positions can answer each phrase.
+priv fn fts_answered_by_rowids(phrases: [FtsPhrase]) -> bool {
+    for phrase in phrases { if phrase.tokens.len() > 1 { return false } }
+    true
+}
+
 priv fn fts_empty_match() -> FtsMatchResult {
     FtsMatchResult { ids: [], bm25: .None, bm25_retained: 0 }
 }
@@ -916,11 +956,13 @@ priv fn fts_eval_constraints(
     let empty_all = false
     for con in constraints {
         if con.query_idx >= queries.len() { fail .Corrupt }
+        if ft.detail == .Rowids && con.col_filter is .Some { fail .Sql { at: 0 } }
         let slot: u64 = match parsed_map[con.query_idx] {
             .Some(idx) => idx,
             .None => {
                 let (phrases, is_empty) = fts_parse_match(ft.tokenizer, queries[con.query_idx].view_of(), mut retained)?
                 let idx = parsed_pool.len()
+                if ft.detail == .Rowids && !fts_answered_by_rowids(phrases.view_of()) { fail .Sql { at: 0 } }
                 parsed_pool.push((move phrases, is_empty))
                 parsed_map[con.query_idx] = .Some(idx)
                 idx

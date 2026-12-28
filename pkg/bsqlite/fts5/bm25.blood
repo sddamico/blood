@@ -183,11 +183,12 @@ priv fn read_bm25_varint(raw: [u8], at: u64) -> (u64, u64) fails { Error } {
 }
 
 priv fn read_doc_tokens(mut p: Pager, sh: FtsShadows, ft: FtsTable, rowid: i64, mut d: Decode) -> u64 needs { std.sys.Fs } fails { Error } {
+    let .Some(ds) = sh.docsize else { fail .Corrupt }
     let sz_raw: Vec<u8> = if ft.content is .ContentlessDelete {
-        let .Some((sz, _)) = fts_get_docsize_cd(mut p, sh.docsize, rowid, mut d)? else { fail .Corrupt }
+        let .Some((sz, _)) = fts_get_docsize_cd(mut p, ds, rowid, mut d)? else { fail .Corrupt }
         sz
     } else {
-        let .Some(sz) = fts_get_blob(mut p, sh.docsize, rowid, mut d)? else { fail .Corrupt }
+        let .Some(sz) = fts_get_blob(mut p, ds, rowid, mut d)? else { fail .Corrupt }
         sz
     }
     let b = sz_raw.view_of()

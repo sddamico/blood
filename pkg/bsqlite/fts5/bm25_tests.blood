@@ -348,13 +348,14 @@ test "bm25 resolves aliases, joins, derived tables, external content, and invali
         let .Some(fbad_cat) = db.session.catalog else { fail Error.Corrupt }
         let .Some(fbad_fi) = fbad_cat.schema.fts_index("fbad") else { fail Error.Corrupt }
         let fbad_sh = fts_open_shadows_cat(fbad_cat, fbad_cat.schema.fts[fbad_fi])?
-        fts_put_blob(mut db.session.pager, fbad_sh.docsize, 1, b"\x01", mut db.session.tree)?
+        let .Some(fbad_ds) = fbad_sh.docsize else { fail Error.Corrupt }
+        fts_put_blob(mut db.session.pager, fbad_ds, 1, b"\x01", mut db.session.tree)?
         assert (try db.exec("SELECT bm25(fbad) FROM fbad WHERE fbad MATCH 'ok'")) is .Err(.Corrupt)
-        fts_put_blob(mut db.session.pager, fbad_sh.docsize, 1, b"\x01\x01\x00", mut db.session.tree)?
+        fts_put_blob(mut db.session.pager, fbad_ds, 1, b"\x01\x01\x00", mut db.session.tree)?
         assert (try db.exec("SELECT bm25(fbad) FROM fbad WHERE fbad MATCH 'ok'")) is .Err(.Corrupt)
-        fts_del_rowid(mut db.session.pager, fbad_sh.docsize, 1, mut db.session.tree)?
+        fts_del_rowid(mut db.session.pager, fbad_ds, 1, mut db.session.tree)?
         assert (try db.exec("SELECT bm25(fbad) FROM fbad WHERE fbad MATCH 'ok'")) is .Err(.Corrupt)
-        fts_put_blob(mut db.session.pager, fbad_sh.docsize, 1, b"\x01\x01", mut db.session.tree)?
+        fts_put_blob(mut db.session.pager, fbad_ds, 1, b"\x01\x01", mut db.session.tree)?
         fts_put_blob(mut db.session.pager, fbad_sh.data, FTS_AVG_ROWID, b"\x02\x00\x00", mut db.session.tree)?
         assert (try db.exec("SELECT bm25(fbad) FROM fbad WHERE fbad MATCH 'ok'")) is .Err(.Corrupt)
         fts_put_blob(mut db.session.pager, fbad_sh.data, FTS_AVG_ROWID, b"\x01\x02\x02", mut db.session.tree)?

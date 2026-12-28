@@ -36,14 +36,12 @@ priv fn schema_edit(cat: Catalog, layout: Epoch, sql: str, trust: SchemaTrust) -
             if opt { return .NoChange }
             fail Error.Sql { at: 0 }
         }
-        let si = 0u32
-        while si < fts_shadow_count(ft) {
-            let (sn, _, _) = fts_shadow_sql(ft, si)
+        for kind in fts_shadow_kinds(ft) {
+            let sn = fts_shadow_table(ft, kind)
             if schema_has_table(cat.schema, sn) || schema_has_view(cat.schema, sn) ||
                 ss_index_of(cat, sn) is .Some {
                 fail Error.Sql { at: 0 }
             }
-            si += 1u32
         }
         return .CreateFts(move ft)
     }
@@ -116,10 +114,8 @@ priv fn schema_edit(cat: Catalog, layout: Epoch, sql: str, trust: SchemaTrust) -
             let ft = cat.schema.fts[fi]
             let names: Vec<str> = [ft.name.clone()]
             let trees: Vec<TreeId> = []
-            let si = 0u32
-            while si < fts_shadow_count(ft) {
-                let (sn, _, _) = fts_shadow_sql(ft, si)
-                let .Some(sti) = cat.schema.table_index(sn) else { fail Error.Corrupt }
+            for kind in fts_shadow_kinds(ft) {
+                let .Some(sti) = cat.schema.table_index(fts_shadow_table(ft, kind)) else { fail Error.Corrupt }
                 let st = cat.schema.tables[sti]
                 names.push(st.name.clone())
                 for j in 0..cat.schema.indexes.len() {
@@ -129,7 +125,6 @@ priv fn schema_edit(cat: Catalog, layout: Epoch, sql: str, trust: SchemaTrust) -
                     }
                 }
                 trees.push(cat.tables[sti].primary)
-                si += 1u32
             }
             return .Drop(move names, move trees)
         }
@@ -410,15 +405,14 @@ priv fn apply_schema_edit(
                     PageId { raw: 0 }, ft.sql, mut s.work, mut s.tree,
                 )?
                 let base = cat.trees.len()
-                let si = 0u32
-                while si < fts_shadow_count(ft) {
-                    let (sn, ssql, ty) = fts_shadow_sql(ft, si)
-                    let id = TreeId { raw: base.to_u32() + si }
+                let kinds = fts_shadow_kinds(ft)
+                for i in 0..kinds.len() {
+                    let (sn, ssql, ty) = fts_shadow_sql(ft, kinds[i])
+                    let id = TreeId { raw: (base + i).to_u32() }
                     let root = ss_new_root(mut s.pager, id, ty)?
                     let _ = ss_schema_row(
                         mut s.pager, cat, "table", sn, sn, root, ssql, mut s.work, mut s.tree,
                     )?
-                    si += 1
                 }
             }
             ss_bump_cookie(mut s.pager)?

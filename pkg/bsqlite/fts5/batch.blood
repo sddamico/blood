@@ -14,7 +14,7 @@ priv struct FtsBatch {
     priv slot: u64 = 0,
     priv setup: Option<Box<FtsSetup>> = .None,
     priv avg: FtsAvg = FtsAvg { n_row: 0, sums: [] },
-    priv terms: FtsTerms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(default_hash_key()) },
+    priv terms: FtsTerms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u32>(default_hash_key()) },
     priv bytes: u64 = 0,
 }
 
@@ -46,6 +46,16 @@ priv struct FtsPending {
     priv batch: FtsBatchPhase = .Off,
 }
 
+/// Whether a row with rowid `id` can go into batch `b`, which becomes one
+/// segment. A segment can't list a rowid twice under a term, and SQLite takes a
+/// repeated rowid when no shadow table lists the rowids. Such a row starts a new
+/// batch unless its rowid is above all in this one.
+priv fn fts_joins_batch(ft: FtsTable, b: FtsBatch, id: i64) -> bool {
+    if ft.sizes == .Kept || ft.content is .Normal { return true }
+    let n = b.terms.posts.len()
+    n == 0 || id > b.terms.posts[n - 1].rowid
+}
+
 priv fn fts_write_batch(mut p: Pager, cat: Catalog, b: FtsBatch, mut facts: Evidence, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
     if b.bytes == 0 { return }
     let .Some(ctx_box) = b.setup else { fail .Corrupt }
@@ -70,10 +80,10 @@ priv enum FtsBatchKind { Insert, Delete }
 
 // VALUES cannot read the index; SELECT and DELETE spool targets before the
 // write loop, so fts_begin_dml spills any prior batch first. Direct inserts
-// and deletes have no trigger steps; docsize rejects duplicate inserted
-// rowids and content removal prevents duplicate deleted rowids, so
-// (term, rowid) is unique. Commands, updates, trigger writes and V2 origin
-// accounting stay eager.
+// and deletes have no trigger steps; a repeated inserted rowid is refused or
+// starts a new batch (`fts_joins_batch`) and content removal prevents
+// duplicate deleted rowids, so (term, rowid) is unique. Commands, updates,
+// trigger writes and V2 origin accounting stay eager.
 priv fn fts_batch_slot(cat: Catalog, prog: Program) -> Option<u64> fails { Error } {
     match prog.body {
         .Insert(ins) => {

@@ -1,15 +1,37 @@
-/// SQLite FTS5 Porter stemmer (matching `ext/fts5/fts5_tokenize.c`) and
-/// `unicode61` `remove_diacritics` 0 / 2 differential fold tables (on top of
-/// `FTS_MAP_RUNS`, which encodes `remove_diacritics 1`).
+/// FTS5 tokenizer options, SQLite's Porter stemmer (matching
+/// `ext/fts5/fts5_tokenize.c`) and `unicode61` `remove_diacritics` 0 / 2
+/// differential fold tables (on top of `FTS_MAP_RUNS`, which encodes
+/// `remove_diacritics 1`).
 namespace bsqlite
 
 priv const FTS_PORTER_MAX_TOKEN: u64 = 64
 
+/// How `trigram` folds a character before it goes into a token.
+@derive(Copy, Eq)
+priv enum FtsTrigramFold {
+    /// `case_sensitive 1`
+    Exact,
+    Case,
+    /// `remove_diacritics 1` or `2`, which mean the same to `trigram`.
+    CaseAndMarks,
+}
+
+/// Which characters make a token.
+@derive(Copy, Eq)
+priv enum FtsSplit {
+    /// Runs of letters and digits. `remove_diacritics` is `0` to keep them,
+    /// `1` to remove simple ones (default), or `2` to remove all.
+    Unicode61 { remove_diacritics: u8 },
+    /// Every window of three characters.
+    Trigram(FtsTrigramFold),
+}
+
+/// A table's `tokenize=` option.
 @derive(Copy, Eq)
 priv struct FtsTokenizer {
+    /// Whether each token is stemmed afterwards.
     porter: bool = false,
-    /// `0` = keep diacritics, `1` = remove simple (default), `2` = remove all.
-    remove_diacritics: u8 = 1u8,
+    split: FtsSplit = .Unicode61 { remove_diacritics: 1u8 },
 }
 
 priv const FTS_DIAC_RD0: [u64; 376] = [

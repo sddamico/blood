@@ -124,8 +124,6 @@ test "fts5: DDL validation, collisions, introspection, and unsupported forms" {
         defer Database.close(move db)
 
         // Unsupported virtual table forms fail closed with Unsupported.
-        assert (try db.exec("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', tokenize='trigram')")) is .Err(.Unsupported)
-        assert (try db.exec("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', tokenize='porter trigram')")) is .Err(.Unsupported)
         assert (try db.exec("CREATE VIRTUAL TABLE vt USING rtree(id, x0, x1)")) is .Err(.Unsupported)
         assert (try db.exec("CREATE VIRTUAL TABLE vt USING fts5(x, contentless_delete=1)")) is .Err(.Sql { .. })
         assert (try db.exec("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', contentless_delete=1)")) is .Err(.Sql { .. })
@@ -133,10 +131,12 @@ test "fts5: DDL validation, collisions, introspection, and unsupported forms" {
         assert (try db.exec("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', tokenize='unicode61 remove_diacritics 3')")) is .Err(.Sql { .. })
         assert (try db.exec("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', prefix='2')")) is .Err(.Unsupported)
         assert (try db.exec("CREATE VIRTUAL TABLE vt USING fts5(x UNINDEXED, content='t')")) is .Err(.Unsupported)
-        assert (try db.exec("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', columnsize=0)")) is .Err(.Unsupported)
-        assert (try db.exec("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', detail=none)")) is .Err(.Unsupported)
         assert (try db.exec("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', unknown_opt=1)")) is .Err(.Unsupported)
         assert (try db.exec("CREATE VIRTUAL TABLE temp.vt USING fts5(x, content='t')")) is .Err(.Unsupported)
+
+        for option in ["tokenize='trigram'", "tokenize='porter trigram'", "columnsize=0", "detail=none"] {
+            fts_t_exec(mut db, "CREATE VIRTUAL TABLE vt USING fts5(x, content='t', $option); DROP TABLE vt")?
+        }
 
         // Invalid syntax / duplicate columns.
         assert (try db.exec("CREATE VIRTUAL TABLE d1 USING fts5(x, x, content='t')")) is .Err(.Sql { .. })
@@ -1386,7 +1386,7 @@ test "fts5: porter stemmer and unicode61 remove_diacritics 0/1/2 parity" {
         ("runningaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "runningaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
         ("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxes", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxe"),
     ]
-    let cfg = FtsTokenizer { porter: true, remove_diacritics: 2u8 }
+    let cfg = FtsTokenizer { porter: true, split: .Unicode61 { remove_diacritics: 2u8 } }
     for pair in vecs {
         let out: Vec<Vec<u8>> = []
         let ret: u64 = 0
@@ -1401,7 +1401,7 @@ test "fts5: porter stemmer and unicode61 remove_diacritics 0/1/2 parity" {
     }
     let out0: Vec<Vec<u8>> = []
     let ret0: u64 = 0
-    fts_tokenize_with(FtsTokenizer { porter: false, remove_diacritics: 0u8 }, "Café NAÏVE ǖ É", mut out0, mut ret0)?
+    fts_tokenize_with(FtsTokenizer { split: .Unicode61 { remove_diacritics: 0u8 } }, "Café NAÏVE ǖ É", mut out0, mut ret0)?
     assert out0.len() == 4
     assert (std.text.from_utf8_slice(out0[0].view_of()[1..out0[0].len()]) ?? "") == "café"
     assert (std.text.from_utf8_slice(out0[1].view_of()[1..out0[1].len()]) ?? "") == "naïve"
@@ -1410,7 +1410,7 @@ test "fts5: porter stemmer and unicode61 remove_diacritics 0/1/2 parity" {
 
     let out1: Vec<Vec<u8>> = []
     let ret1: u64 = 0
-    fts_tokenize_with(FtsTokenizer { porter: false, remove_diacritics: 1u8 }, "Café ǖ", mut out1, mut ret1)?
+    fts_tokenize_with(FtsTokenizer {}, "Café ǖ", mut out1, mut ret1)?
     assert out1.len() == 2
     assert (std.text.from_utf8_slice(out1[0].view_of()[1..out1[0].len()]) ?? "") == "cafe"
     assert (std.text.from_utf8_slice(out1[1].view_of()[1..out1[1].len()]) ?? "") == "ǖ"
@@ -1559,7 +1559,7 @@ test "fts5: review fixes (rd0 leading diacritics, real rowid bounds, hidden col 
         defer Database.close(move db)
 
         // B1: remove_diacritics 0 drops leading/standalone combining diacritics while preserving mid-token ones.
-        let rd0 = FtsTokenizer { porter: false, remove_diacritics: 0u8 }
+        let rd0 = FtsTokenizer { split: .Unicode61 { remove_diacritics: 0u8 } }
         let t_only: Vec<Vec<u8>> = []
         let r0: u64 = 0
         fts_tokenize_with(rd0, "\u{0300}\u{0301}", mut t_only, mut r0)?
@@ -2145,7 +2145,7 @@ test "fts5: bounded single-token and prefix MATCH preserves merge semantics acro
             },
             tomb: fts_tomb_cache_new(dummy_seg),
             ti: 0, cur_term: [0x74u8], in_term: true, start_pg: 1, first_row: false, prev_rowid: 1,
-            rank: 0, done: false, rowid: 1, delete: false, has_pos: true, poslist: [2u8],
+            rank: 0, done: false, rowid: 1, kind: .Adds, poslist: [2u8],
         }
         let term_cap = sc.cur_term.cap()
         let pos_cap = sc.poslist.cap()
@@ -2196,7 +2196,7 @@ test "fts5: bounded single-token and prefix MATCH preserves merge semantics acro
                 let pt = 0u64
                 let probe = fts_sc_open(mut db.session.pager, sh_f, seg, 0, tea_bound, .Skip, mut pt, mut dec)?
                 let pb = fts_sc_bytes(probe)
-                let ok = !probe.done && probe.has_pos && pt == 0
+                let ok = !probe.done && probe.kind != .Deletes && pt == 0
                 close_segment_cursor(mut probe, mut pt)
                 if ok { live_seg = .Some((seg, pb)) }
             }

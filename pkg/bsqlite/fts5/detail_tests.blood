@@ -1,0 +1,400 @@
+namespace bsqlite
+
+// Segments without positions (`detail=none`) and tables without `_docsize`
+// (`columnsize=0`), checked entry by entry against real SQLite.
+
+test "detail=none stores a segment byte for byte as SQLite does" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        fts_t_exec(mut db, "CREATE VIRTUAL TABLE f USING fts5(x, detail=none); INSERT INTO f(rowid, x) VALUES(-5, 'a'), (0, 'a a'), (7, 'a')")?
+        assert fts_t_str_at(mut db, "SELECT hex(block) FROM f_data WHERE id > 10", 0, 0)? == "00000012023061FFFFFFFFFFFFFFFFFB050704"
+        assert fts_t_rows_eq(fts_t_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'a'", [])?.view_of(), [-5, 0, 7])
+    }
+}
+
+test "detail=none reads rowid 0 at the start of a page as a rowid" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !fts_t_has_stock_fts5() { return }
+        let tmp = std.r#test.TempDir.with_prefix("fts5-page-start")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        // Move rowid 0 along the pages, so that it starts one after an entry of each kind.
+        let starts: u64 = 0
+        for n in 1..=24 {
+            let path = "$dir/$n.db"
+            let sql = "CREATE VIRTUAL TABLE f USING fts5(x, content='', detail=none);INSERT INTO f(f, rank) VALUES('pgsz', 32);INSERT INTO f(f, rank) VALUES('automerge', 0);"
+            sql.push("WITH n(i) AS (SELECT -$n UNION ALL SELECT i + 1 FROM n WHERE i < 30) INSERT INTO f(rowid, x) SELECT i, 'a' FROM n;")
+            sql.push("BEGIN;WITH n(i) AS (SELECT -$n UNION ALL SELECT i + 1 FROM n WHERE i < 0) INSERT INTO f(f, rowid, x) SELECT 'delete', i, 'a' FROM n WHERE i % 2 = 0;COMMIT;")
+            sql.push("SELECT count(*) FROM f_data WHERE hex(substr(block, 1, 5)) LIKE '0004____00';")
+            starts += b8_num(b8_stock(path, sql)?)?
+            let want: Vec<i64> = []
+            for i in -(n.to_i64())..=30 { if i > 0 || i % 2 != 0 { want.push(i) } }
+            let db = Database.open_writer(path, dir)?
+            defer Database.close(move db)
+            assert fts_t_rows_eq(fts_t_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'a'", [])?.view_of(), want.view_of())
+            // Enough segments to merge them all.
+            for i in 31i64..=60 {
+                fts_t_exec(mut db, "INSERT INTO f(rowid, x) VALUES($i, 'a')")?
+                want.push(i)
+            }
+            assert fts_t_rows_eq(fts_t_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'a'", [])?.view_of(), want.view_of())
+        }
+        assert starts > 0
+    }
+}
+
+/// The entries of rowids `low..=20` for one term, as a batch would hold them.
+priv fn fts_one_term(low: i64, step: i64, delete: bool, mut p: Pager) -> FtsTerms {
+    let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u32>(p.hash_key), delete }
+    let id = terms.ids.put([FTS_TERM_PREFIX, 'a'], 0u32).to_u32()
+    let rowid = low
+    while rowid <= 20 {
+        terms.posts.push(FtsPosting { term: id, rowid, end: 0u32 })
+        rowid += step
+    }
+    terms
+}
+
+test "detail=none keeps the marks of an entry on its page, and through a merge" {
+    provide { std.sys.MemFs } {
+        for low in -20i64..=-1 {
+            let db = Database.open_writer("/marks.db", "/")?
+            defer Database.close(move db)
+            fts_t_exec(mut db, "DROP TABLE IF EXISTS f; CREATE VIRTUAL TABLE f USING fts5(x, detail=none); BEGIN IMMEDIATE")?
+            let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+            let sh = fts_open_shadows_cat(cat, cat.schema.fts[0])?
+            // Segment 2 deletes every row, and segment 3 adds every other one again.
+            let deleted = fts_one_term(low, 1, true, mut db.session.pager)
+            let added = fts_one_term(low, 2, false, mut db.session.pager)
+            let last_2 = fts_write_seg(mut db.session.pager, sh, 2, 32, deleted, mut db.session.tree)?
+            let last_3 = fts_write_seg(mut db.session.pager, sh, 3, 32, added, mut db.session.tree)?
+            let segs = [FtsSeg { segid: 2, pgno_first: 1, pgno_last: last_2 }, FtsSeg { segid: 3, pgno_first: 1, pgno_last: last_3 }]
+            let last_4 = fts_stream_merge(mut db.session.pager, sh, 4, 32, segs, false, mut db.session.tree)?
+            let last_5 = fts_stream_merge(mut db.session.pager, sh, 5, 32, segs, true, mut db.session.tree)?
+            for (segid, last) in [(2u64, last_2), (3u64, last_3), (4u64, last_4), (5u64, last_5)] {
+                let entries: Vec<FtsRawPosting> = []
+                let retained: u64 = 0
+                fts_scan_segment(
+                    mut db.session.pager, sh, FtsSeg { segid, pgno_first: 1, pgno_last: last }, 0,
+                    [FTS_TERM_PREFIX, 'a'], false, false, mut retained, mut entries, mut db.session.tree.decode,
+                )?
+                let step: i64 = if segid == 3 || segid == 5 { 2 } else { 1 }
+                assert entries.len().to_i64() == (20 - low) / step + 1
+                for i in 0..entries.len() {
+                    let want: FtsEntryKind = if segid == 2 { .Deletes }
+                        else if segid != 4 { .Adds }
+                        else if i % 2 == 0 { .Replaces }
+                        else { .Deletes }
+                    assert entries[i].rowid == low + i.to_i64() * step
+                    assert entries[i].kind == want
+                }
+            }
+            std.test.assert_eq("pages", fts_o_lines(mut db, "SELECT hex(block) FROM f_data WHERE length(block) > 32")?, "")
+            // A term can't have the same rowid twice in one segment.
+            let twice = fts_one_term(19, 1, false, mut db.session.pager)
+            twice.posts.push(twice.posts[0])
+            assert (try fts_write_seg(mut db.session.pager, sh, 6, 32, twice, mut db.session.tree)) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "detail=none refuses what needs positions, even on an empty table" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        fts_t_exec(mut db, "CREATE VIRTUAL TABLE f USING fts5(a, b, detail=none); CREATE VIRTUAL TABLE g USING fts5(a, detail=none, tokenize='trigram')")?
+        for _ in 0..2 {
+            for sql in [
+                "SELECT rowid FROM f WHERE f MATCH '\"one two\"'",
+                "SELECT rowid FROM f WHERE f MATCH 'one-two'",
+                "SELECT rowid FROM f WHERE a MATCH 'one'",
+                "SELECT rowid FROM g WHERE g MATCH 'four'",
+            ] {
+                std.test.assert_msg((try db.query(sql)) is .Err(.Sql { .. } | .Unsupported), sql)
+            }
+            assert (try db.query("SELECT bm25(f) FROM f WHERE f MATCH 'one'")) is .Err(.Unsupported)
+            fts_t_exec(mut db, "INSERT INTO f(a, b) VALUES('one two', 'three'); INSERT INTO g(a) VALUES('four')")?
+        }
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM f WHERE f MATCH 'one three'")? == 2
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM f WHERE f MATCH 'thr*'")? == 2
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM g WHERE g MATCH 'fou our'")? == 2
+    }
+}
+
+test "a contentless table without sizes can't list its rowids or choose one" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        fts_t_exec(mut db, "CREATE VIRTUAL TABLE f USING fts5(x, content='', columnsize=0); INSERT INTO f(rowid, x) VALUES(3, 'one')")?
+        assert (try db.exec("INSERT INTO f(x) VALUES('two')")) is .Err(.Mismatch)
+        assert (try db.exec("INSERT INTO f(rowid, x) VALUES(4, 'two'), (NULL, 'two')")) is .Err(.Mismatch)
+        assert (try db.query("SELECT rowid FROM f")) is .Err(.Sql { .. })
+        assert (try db.query("SELECT rowid FROM f WHERE rowid = 3")) is .Err(.Sql { .. })
+        assert (try db.query("SELECT bm25(f) FROM f WHERE f MATCH 'one'")) is .Err(.Unsupported)
+        assert b10e_read_i64(mut db, "SELECT count(*) FROM f WHERE f MATCH 'two'")? == 0
+        assert (try db.exec("DELETE FROM f WHERE rowid = 3")) is .Err(.Sql { .. })
+
+        // With content of its own, a table still knows its rowids.
+        fts_t_exec(mut db, "CREATE VIRTUAL TABLE n USING fts5(x, columnsize=0); INSERT INTO n(rowid, x) VALUES(3, 'one'); INSERT INTO n(x) VALUES('two')")?
+        assert fts_t_rows_eq(fts_t_ids(mut db, "SELECT rowid FROM n", [])?.view_of(), [3, 4])
+        assert (try db.exec("INSERT INTO n(rowid, x) VALUES(3, 'again')")) is .Err(.Constraint)
+        fts_t_exec(mut db, "UPDATE n SET x = 'three' WHERE rowid = 3; DELETE FROM n WHERE rowid = 4")?
+        assert fts_t_rows_eq(fts_t_ids(mut db, "SELECT rowid FROM n WHERE n MATCH 't*'", [])?.view_of(), [3])
+    }
+}
+
+/// How a row leaves a table.
+@derive(Copy, Eq)
+priv enum FtsRemoval {
+    /// `INSERT INTO f(f, rowid, x) VALUES('delete', ...)` with the row's text.
+    Command,
+    /// `DELETE FROM f WHERE rowid = ...`
+    Statement,
+}
+
+/// Whether the table can tell that it holds a rowid already.
+@derive(Copy, Eq)
+priv enum FtsRepeats { Taken, Refused }
+
+priv struct FtsVariant { name: str, options: str, removal: FtsRemoval, repeats: FtsRepeats }
+
+/// Every way to combine the options that leave something out of the index.
+priv fn fts_variants() -> Vec<FtsVariant> {
+    [
+        FtsVariant { name: "c00", options: "content='', columnsize=0, detail=none", removal: .Command, repeats: .Taken },
+        FtsVariant { name: "c10", options: "content='', columnsize=1, detail=none", removal: .Command, repeats: .Refused },
+        FtsVariant { name: "c01", options: "content='', columnsize=0, detail=full", removal: .Command, repeats: .Taken },
+        FtsVariant { name: "d10", options: "content='', contentless_delete=1, detail=none", removal: .Statement, repeats: .Refused },
+        FtsVariant { name: "n00", options: "columnsize=0, detail=none", removal: .Statement, repeats: .Refused },
+        FtsVariant { name: "n10", options: "columnsize=1, detail=none", removal: .Statement, repeats: .Refused },
+        FtsVariant { name: "n01", options: "columnsize=0, detail=full", removal: .Statement, repeats: .Refused },
+        FtsVariant { name: "x00", options: "content='src', content_rowid='id', columnsize=0, detail=none", removal: .Command, repeats: .Taken },
+        FtsVariant { name: "x10", options: "content='src', content_rowid='id', columnsize=1, detail=none", removal: .Command, repeats: .Refused },
+    ]
+}
+
+priv fn fts_words() -> Vec<str> { ["a", "ab", "abc", "b", "bcdefghijklmnopqrstuvwxyz", "zz"] }
+
+priv struct FtsLiveRow { table: u64, rowid: i64, words: Vec<u64> }
+
+/// What the tables should hold.
+priv struct FtsModel {
+    rows: Vec<FtsLiveRow> = [],
+    /// Table, word and rowid of each entry that counts.
+    hits: Vec<(u64, u64, i64)> = [],
+}
+
+priv fn fts_row_text(words: [u64]) -> str {
+    let all = fts_words()
+    let out = ""
+    for w in words { out.push("${all[w]} ") }
+    out
+}
+
+priv fn FtsModel.add(mut m: FtsModel, move row: FtsLiveRow) {
+    for w in row.words {
+        let hit = (row.table, w, row.rowid)
+        if !m.hits.contains(hit) { m.hits.push(hit) }
+    }
+    m.rows.push(move row)
+}
+
+priv fn FtsModel.take(mut m: FtsModel, i: u64) -> FtsLiveRow {
+    let row = m.rows[i].clone()
+    m.hits = m.hits.filter { hit => !(hit.0 == row.table && hit.2 == row.rowid && row.words.contains(hit.1)) }
+    let _ = try m.rows.remove(i)
+    row
+}
+
+priv fn FtsModel.rowids(m: FtsModel, table: u64, word: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for hit in m.hits { if hit.0 == table && hit.1 == word { out.push(hit.2) } }
+    out.sort()
+    out
+}
+
+/// Which engine runs the next statements.
+@derive(Copy, Eq)
+priv enum FtsEngine { Ours, Theirs }
+
+/// A statement, and whether it has to fail as a whole.
+priv struct FtsStep { sql: str, refused: bool }
+
+priv fn fts_draw_row(table: u64, mut t: std.Tape) -> FtsLiveRow {
+    let rowid = match t.pick(12) {
+        0 => t.int_span(-0x1_0000_0000, 0x1_0000_0000),
+        _ => t.int_span(-6, 14),
+    }
+    let words: Vec<u64> = []
+    for _ in 0..=t.pick(4) { words.push(t.pick(6)) }
+    FtsLiveRow { table, rowid, words }
+}
+
+/// Draw one statement for table `ti`, and apply it to `m` unless it must fail.
+priv fn fts_draw_step(v: FtsVariant, ti: u64, mut m: FtsModel, mut t: std.Tape) -> FtsStep {
+    let live: Vec<u64> = []
+    for i in 0..m.rows.len() { if m.rows[i].table == ti { live.push(i) } }
+    if live.len() != 0 && t.pick(5) < 2 {
+        let row = m.take(live[t.pick(live.len())])
+        let sql = match v.removal {
+            .Command => "INSERT INTO ${v.name}(${v.name}, rowid, x) VALUES('delete', ${row.rowid}, '${fts_row_text(row.words.view_of())}')",
+            .Statement => if v.name.starts_with("n") && t.bool() {
+                let next = FtsLiveRow { rowid: row.rowid, ..fts_draw_row(ti, mut t) }
+                let text = fts_row_text(next.words.view_of())
+                m.add(move next)
+                "UPDATE ${v.name} SET x = '$text' WHERE rowid = ${row.rowid}"
+            } else {
+                "DELETE FROM ${v.name} WHERE rowid = ${row.rowid}"
+            }
+        }
+        return FtsStep { sql, refused: false }
+    }
+    let after = m.clone()
+    let refused = false
+    let sql = "INSERT INTO ${v.name}(rowid, x) VALUES"
+    for i in 0..=t.pick(3) {
+        let row = fts_draw_row(ti, mut t)
+        if i != 0 { sql.push(", ") }
+        sql.push("(${row.rowid}, '${fts_row_text(row.words.view_of())}')")
+        if v.repeats == .Refused && after.rows.any({ r => r.table == ti && r.rowid == row.rowid }) { refused = true }
+        after.add(move row)
+    }
+    if v.repeats == .Taken && t.pick(6) == 0 {
+        // It can't choose a rowid, so this undoes the rows before it.
+        sql.push(", (NULL, 'zz')")
+        refused = true
+    }
+    if !refused { m = move after }
+    FtsStep { sql, refused }
+}
+
+/// Run some statements in `path` with one engine, in and out of transactions.
+priv fn fts_run_phase(
+    engine: FtsEngine, path: str, dir: str, tables: [FtsVariant], mut m: FtsModel, mut t: std.Tape,
+) -> bool needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let script: Vec<FtsStep> = []
+    let before_begin = m.clone()
+    let before_save = m.clone()
+    let depth: u64 = 0
+    for _ in 0..t.uint_span(10, 60) {
+        let control = match (depth, t.pick(12)) {
+            (0, 0 | 1) => { depth = 1; before_begin = m.clone(); "BEGIN" }
+            (1, 0) => { depth = 0; "COMMIT" }
+            (1, 1) => { depth = 0; m = before_begin.clone(); "ROLLBACK" }
+            (1, 2 | 3) => { depth = 2; before_save = m.clone(); "SAVEPOINT s" }
+            (2, 0 | 1) => { m = before_save.clone(); "ROLLBACK TO s" }
+            (2, 2) => { depth = 1; "RELEASE s" }
+            _ => "",
+        }
+        if control.len() != 0 {
+            script.push(FtsStep { sql: control, refused: false })
+            continue
+        }
+        let ti = t.pick(tables.len)
+        let name = tables[ti].name
+        if engine == .Theirs && t.pick(8) == 0 {
+            script.push(FtsStep { sql: "INSERT INTO $name($name, rank) VALUES('merge', ${t.int_span(-4, 4)})", refused: false })
+            continue
+        }
+        let step = fts_draw_step(tables[ti], ti, mut m, mut t)
+        if engine == .Ours || !step.refused { script.push(move step) }
+    }
+    if depth != 0 { script.push(FtsStep { sql: "COMMIT", refused: false }) }
+
+    if engine == .Theirs {
+        let _ = b8_stock(path, std.text.join(script.map { s => "${s.sql};" }, "\n"))?
+        return true
+    }
+    let db = Database.open_writer(path, dir)?
+    defer Database.close(move db)
+    for step in script {
+        let got = try db.exec(step.sql)
+        t.show<str>("sql", step.sql)
+        if got.is_err() != step.refused {
+            if got is .Err(e) { t.show<Error>("error", e) }
+            return false
+        }
+    }
+    fts_agrees(mut db, tables, m, mut t)?
+}
+
+/// Whether a search for each word finds the rows that the model has.
+priv fn fts_agrees(mut db: Database, tables: [FtsVariant], m: FtsModel, mut t: std.Tape) -> bool needs { std.sys.Fs } fails { Error } {
+    let words = fts_words()
+    for ti in 0..tables.len {
+        for w in 0..words.len() {
+            let name = tables[ti].name
+            let sql = "SELECT rowid FROM $name WHERE $name MATCH '${words[w]}'"
+            let got = fts_t_ids(mut db, sql, [])?
+            let want = m.rowids(ti, w)
+            if got != want {
+                t.show<str>("search", sql)
+                t.show<Vec<i64>>("got", got)
+                t.show<Vec<i64>>("want", want)
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Whether SQLite lists the entries that the model has, and finds the file sound.
+priv fn fts_listed(path: str, tables: [FtsVariant], m: FtsModel, mut t: std.Tape) -> bool needs { std.sys.Process } fails { Error } {
+    let words = fts_words()
+    let sql = "PRAGMA integrity_check;"
+    let want = "ok\n"
+    for ti in 0..tables.len {
+        let name = tables[ti].name
+        sql.push("CREATE VIRTUAL TABLE temp.v_$name USING fts5vocab(main, $name, instance);")
+        sql.push("SELECT DISTINCT '$name ' || term || ' ' || doc FROM v_$name ORDER BY term, doc;")
+        // An external table's text isn't there to compare with.
+        if !name.starts_with("x") { sql.push("INSERT INTO $name($name) VALUES('integrity-check');") }
+        for w in 0..words.len() {
+            for id in m.rowids(ti, w) { want.push("$name ${words[w]} $id\n") }
+        }
+    }
+    let got = b8_stock(path, sql)?
+    if got.trim() != want.trim() {
+        t.show<str>("listed", got)
+        t.show<str>("expected", want)
+        return false
+    }
+    true
+}
+
+priv fn fts_detail_trial(mut t: std.Tape) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let tmp = std.r#test.TempDir.with_prefix("fts5-detail") catch { std.sys.IoError { .. } => fail Error.Corrupt }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = std.r#test.TempDir.path(tmp)
+    let path = "$dir/f.db"
+    let variants = fts_variants()
+    let first = t.pick(variants.len())
+    let second = (first + 1 + t.pick(variants.len() - 1)) % variants.len()
+    let tables: Vec<FtsVariant> = [variants[first].clone(), variants[second].clone()]
+    let sql = "CREATE TABLE src(id INTEGER PRIMARY KEY, x TEXT);"
+    for v in tables {
+        sql.push("CREATE VIRTUAL TABLE ${v.name} USING fts5(x, ${v.options});")
+        sql.push("INSERT INTO ${v.name}(${v.name}, rank) VALUES('pgsz', 32);")
+        sql.push("INSERT INTO ${v.name}(${v.name}, rank) VALUES('automerge', 2);")
+    }
+    let _ = b8_stock(path, sql)?
+    let m = FtsModel {}
+    for engine in [FtsEngine.Ours, .Theirs, .Ours] {
+        if !fts_run_phase(engine, path, dir, tables.view_of(), mut m, mut t)? { return false }
+        if !fts_listed(path, tables.view_of(), m, mut t)? { return false }
+    }
+    true
+}
+
+test "tables that leave something out hold what was put in them" (seed: u64) {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !fts_t_has_stock_fts5() { return }
+        verify.property(seed: seed, trials: 12, shrink_replays: 200) { mut t =>
+            match (try fts_detail_trial(mut t)) {
+                .Ok(ok) => ok,
+                .Err(e) => { t.show<Error>("error", e); false }
+            }
+        }
+    }
+}

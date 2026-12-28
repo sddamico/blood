@@ -1,0 +1,219 @@
+namespace bsqlite
+
+// The `tokenize='trigram'`, `detail=none` and `columnsize=0` options, compared
+// with real SQLite wherever it can answer.
+
+priv const FTS_SCHEMA_ROWS: str = "SELECT type || '|' || name || '|' || coalesce(sql, '') FROM sqlite_schema ORDER BY rowid"
+
+/// The first column of every row of `sql`, one per line.
+priv fn fts_o_lines(mut db: Database, sql: str) -> str needs { std.sys.Fs } fails { Error } {
+    let out = ""
+    let rows = db.query(sql)?
+    for i in 0..rows.len() {
+        match rows.cell(i, 0) {
+            .Some(.Text(t)) => out.push(std.text.from_utf8_slice(t.view_of()) ?? "?"),
+            .Some(.Int(n)) => out.push("$n"),
+            _ => fail Error.Corrupt,
+        }
+        out.push("\n")
+    }
+    out
+}
+
+test "FTS5 options are taken and refused as in SQLite, and stored the same" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !fts_t_has_stock_fts5() { return }
+        for args in [
+            "x, tokenize='trigram'",
+            "x, tokenize=trigram",
+            "x, tokenize='TRIGRAM'",
+            "x, tokenize='porter trigram'",
+            "x, tokenize='trigram case_sensitive 1'",
+            "x, tokenize='trigram CASE_SENSITIVE 0 remove_diacritics 2'",
+            "x, tokenize='trigram remove_diacritics 1'",
+            "x, tokenize='trigram case_sensitive 1 case_sensitive 0 remove_diacritics 1'",
+            "x, tokenize='trigram remove_diacritics 1 remove_diacritics 0 case_sensitive 1'",
+            "x, tokenize='trigram case_sensitive 1 remove_diacritics 1'",
+            "x, tokenize='trigram case_sensitive'",
+            "x, tokenize='trigram case_sensitive 2'",
+            "x, tokenize='trigram case_sensitive 01'",
+            "x, tokenize='trigram remove_diacritics 3'",
+            "x, tokenize='trigram remove_diacritics'",
+            "x, tokenize='trigram tokenchars a'",
+            "x, detail=none",
+            "x, DETAIL=NONE",
+            "x, detail='none'",
+            "x, detail=\"none\"",
+            "x, detail=n",
+            "x, detail=f",
+            "x, detail=none, detail=full",
+            "x, detail=nones",
+            "x, detail=''",
+            "x, detail=rowids",
+            "x, columnsize=0",
+            "x, columnsize='0'",
+            "x, columnsize=1",
+            "x, columnsize=0, columnsize=1",
+            "x, columnsize=1, columnsize=0",
+            "x, columnsize=2",
+            "x, columnsize=00",
+            "x, content='', columnsize=0, detail=none, tokenize='trigram'",
+            "x, content='', contentless_delete=1, detail=none",
+            "x, content='', contentless_delete=1, columnsize=0",
+            "x, content='', columnsize=0, contentless_delete=1, columnsize=1",
+            "x, content='', contentless_delete=1, contentless_delete=0, columnsize=0",
+            "x, content='t', columnsize=0, detail=none",
+            "a, b, columnsize=0, detail=none, tokenize='porter unicode61 remove_diacritics 2'",
+        ] {
+            let ddl = "CREATE VIRTUAL TABLE f USING fts5($args)"
+            let theirs = try b8_stock(":memory:", "$ddl; $FTS_SCHEMA_ROWS;")
+            let db = Database.open_memory_rw()?
+            defer Database.close(move db)
+            let ours = try db.exec(ddl)
+            if theirs is .Ok(want) {
+                if ours is .Err(e) { std.test.fail_msg("$ddl: refused with $e") }
+                std.test.assert_eq(ddl, fts_o_lines(mut db, FTS_SCHEMA_ROWS)?.trim(), want.trim())
+                fts_t_exec(mut db, "DROP TABLE f")?
+                assert db.query(FTS_SCHEMA_ROWS)?.len() == 0
+            } else {
+                std.test.assert_msg(ours is .Err(.Sql { .. }), "$ddl: taken, and SQLite refuses it")
+            }
+        }
+    }
+}
+
+test "FTS5 options that only SQLite has are refused as unsupported" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        for args in ["x, detail=column", "x, detail=COL", "x, det=none", "x, columns=0", "x, tokenize='ascii'"] {
+            let got = try db.exec("CREATE VIRTUAL TABLE f USING fts5($args)")
+            std.test.assert_msg(got is .Err(.Unsupported), args)
+        }
+    }
+}
+
+priv fn fts_o_hex(bytes: [u8]) -> str {
+    let out = ""
+    std.enc.push_hex_in(mut out, bytes, bytes.len, .Upper)
+    out
+}
+
+/// Compare the tokens of every text with those that SQLite indexes for it.
+priv fn check_fts_tokens(options: str, cfg: FtsTokenizer, texts: [Vec<u8>]) needs { std.sys.Process, std.test.Asserts } fails { Error } {
+    let sql = "CREATE VIRTUAL TABLE f USING fts5(x, tokenize='$options');"
+    let want = ""
+    for i in 0..texts.len {
+        sql.push("INSERT INTO f(rowid, x) VALUES($i, CAST(x'${fts_o_hex(texts[i].view_of())}' AS TEXT));")
+        let tokens: Vec<Vec<u8>> = []
+        let retained: u64 = 0
+        fts_tokenize_with(cfg, texts[i].view_of(), mut tokens, mut retained)?
+        for n in 0..tokens.len() {
+            // The index puts a `0` before each term, which fts5vocab leaves out.
+            want.push("$i $n ${fts_o_hex(tokens[n].view_of()[1..tokens[n].len()])}\n")
+        }
+    }
+    sql.push("CREATE VIRTUAL TABLE v USING fts5vocab(f, instance);")
+    sql.push("SELECT doc || ' ' || offset || ' ' || hex(term) FROM v ORDER BY doc, offset;")
+    std.test.assert_eq(options, b8_stock(":memory:", sql)?.trim(), want.trim())
+}
+
+test "trigram makes the tokens that SQLite makes" (seed: u64) {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !fts_t_has_stock_fts5() { return }
+        let texts: Vec<Vec<u8>> = []
+        for text in [
+            "", "a", "ab", "abc", "abcd", "Hello, World!", "AAAA", "ÀÉÎõü ŁÓDŹ", "ẞßSS", "ǅǆǄ", "東京都庁",
+            "e\u{301}e\u{301}a\u{308}", "\u{301}\u{301}\u{301}\u{301}", "a\u{301}\u{302}\u{303}b", "x\u{345}yz\u{345}",
+            "ⒶⒷⓏⓐ", "😀😁😂🤣", "a😀b", "tab\tnew\nline", "İIıi", "ΑΣΑΣ ας",
+        ] { texts.push(std.bytes.of_str(text)) }
+        // NUL, stray and missing continuation bytes, overlong forms and surrogates.
+        for hex in [
+            "6100626364", "000000616263", "616200", "80818283", "6162C3", "6162C36364", "E282616263", "F09F98",
+            "F09F98616263", "FF616263FE", "C080616263", "EDA080616263", "EFBFBE616263",
+        ] {
+            let raw: Vec<u8> = []
+            assert raw.push_hex_decoded(hex)? * 2 == hex.len()
+            texts.push(move raw)
+        }
+        let t = std.tape.fresh(seed)
+        for _ in 0..40 {
+            texts.push(t.vec(24) { mut t => match t.pick(4) { 0 => t.pick(256).to_u8(), _ => (0x41 + t.pick(60)).to_u8() } })
+            texts.push(std.bytes.of_str(t.utf8(24)))
+        }
+        for (options, porter, fold) in [
+            ("trigram", false, FtsTrigramFold.Case),
+            ("trigram case_sensitive 1", false, FtsTrigramFold.Exact),
+            ("trigram remove_diacritics 1", false, FtsTrigramFold.CaseAndMarks),
+            ("trigram remove_diacritics 2", false, FtsTrigramFold.CaseAndMarks),
+            ("porter trigram", true, FtsTrigramFold.Case),
+        ] {
+            check_fts_tokens(options, FtsTokenizer { porter, split: .Trigram(fold) }, texts.view_of())?
+        }
+    }
+}
+
+test "trigram gives every window of three folded characters" {
+    verify.property(seed: 0x7216, trials: 300) { mut t =>
+        let text = t.vec(40) { mut t => match t.pick(3) { 0 => t.pick(256).to_u8(), _ => (0x61 + t.pick(4)).to_u8() } }
+        let fold: FtsTrigramFold = match t.pick(3) { 0 => .Exact, 1 => .Case, _ => .CaseAndMarks }
+        let chars: Vec<u32> = []
+        let at: u64 = 0
+        while at < text.len() {
+            let (cp, next) = fts_decode_utf8(text.view_of(), at)
+            at = next
+            let folded = fts_fold_trigram(cp, fold)
+            if folded != 0 { chars.push(folded) }
+        }
+        let i: u64 = 0
+        let n: u64 = 0
+        let got: Vec<u8> = []
+        while fts_next_token(FtsTokenizer { split: .Trigram(fold) }, text.view_of(), mut i, mut got) {
+            if n + 3 > chars.len() { return false }
+            let want: Vec<u8> = [FTS_TERM_PREFIX]
+            for k in 0..3 { fts_push_utf8_trunc(mut want, chars[n + k]) }
+            if got != want { return false }
+            n += 1
+        }
+        n == chars.len().saturating_sub(2)
+    }
+}
+
+/// `n` bytes of lower-case letters and digits that repeat only by chance.
+priv fn fts_o_varied(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let x: u64 = 0x9e3779b97f4a7c15
+    for _ in 0..n {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        out.push(b"abcdefghijklmnopqrstuvwxyz0123456789"[x % 36])
+    }
+    out
+}
+
+test "detail=none takes a text of five million characters" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        fts_t_exec(mut db, "CREATE VIRTUAL TABLE f USING fts5(x, content='', columnsize=0, detail=none, tokenize='trigram')")?
+        let varied = fts_o_varied(5_000_000)
+        let found = std.text.from_utf8_slice(varied.view_of()[4_999_997..5_000_000]) ?? ""
+        let _ = db.exec_params("INSERT INTO f(rowid, x) VALUES(1, ?1)", [.Text(move varied)])?
+        let _ = db.exec_params("INSERT INTO f(rowid, x) VALUES(2, ?1)", [OwnedVal.text(std.text.repeat("again", 1_000_000))])?
+        assert fts_t_rows_eq(fts_t_ids(mut db, "SELECT rowid FROM f WHERE f MATCH '\"$found\"'", [])?.view_of(), [1])
+        assert fts_t_rows_eq(fts_t_ids(mut db, "SELECT rowid FROM f WHERE f MATCH 'nag AND gai AND ina'", [])?.view_of(), [1, 2])
+        // 2 rows, and 4,999,998 tokens from each.
+        assert fts_t_str_at(mut db, "SELECT hex(block) FROM f_data WHERE id=1", 0, 0)? == "0284E2AC7C"
+    }
+}
+
+test "trigram takes a text of four million characters with positions" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        fts_t_exec(mut db, "CREATE VIRTUAL TABLE f USING fts5(x, tokenize='trigram')")?
+        fts_t_exec(mut db, "INSERT INTO f(rowid, x) VALUES(7, replace(hex(zeroblob(500000)), '00', 'dcbedbb ') || 'end')")?
+        assert fts_t_rows_eq(fts_t_ids(mut db, "SELECT rowid FROM f WHERE f MATCH '\"dbb end\"'", [])?.view_of(), [7])
+    }
+}

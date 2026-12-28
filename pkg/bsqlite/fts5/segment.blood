@@ -332,6 +332,30 @@ priv fn fts_dr_varint(mut p: Pager, sh: FtsShadows, mut dr: FtsDocReader, mut d:
     fail Error.Corrupt
 }
 
+/// The reverse of `fts_entry_size`. An entry that neither has positions nor
+/// overrides anything would do nothing, so no writer makes one.
+priv fn fts_split_entry_size(size: u64) -> (FtsEntryKind, u64) fails { Error } {
+    let pos_len = size >> 1u64
+    if pos_len > MAX_RETAINED { fail Error.Corrupt }
+    let overrides = (size & 1u64) != 0u64
+    if pos_len == 0 {
+        if !overrides { fail Error.Corrupt }
+        return (.Deletes, 0u64)
+    }
+    (if overrides { .Replaces } else { .Adds }, pos_len)
+}
+
+/// Read the zero bytes after a rowid in `.Rowids` detail. A writer keeps them
+/// on the rowid's page, and the next page can start with rowid 0, which is a
+/// zero byte too, so don't look past the end of this one.
+priv fn fts_dr_marks(mut dr: FtsDocReader) -> FtsEntryKind {
+    if dr.pos >= dr.end || dr.page.bytes[dr.pos] != 0u8 { return .Adds }
+    dr.pos += 1
+    if dr.pos >= dr.end || dr.page.bytes[dr.pos] != 0u8 { return .Deletes }
+    dr.pos += 1
+    .Replaces
+}
+
 priv fn fts_dr_bytes(mut p: Pager, sh: FtsShadows, mut dr: FtsDocReader, n: u64, keep: bool, mut out: Vec<u8>, mut d: Decode) needs { std.sys.Fs } fails { Error } {
     let rem = n
     if keep && rem > 0 { out.reserve(if rem < 65_536 { rem } else { 65_536 }) }
@@ -394,7 +418,7 @@ priv fn fts_scan_segment(
         charge(mut retained, poslist.len())?
         out.push(FtsRawPosting {
             term: sc.cur_term.clone(), rowid: sc.rowid, seg_rank,
-            delete: sc.delete, has_pos: sc.has_pos, poslist,
+            kind: sc.kind, poslist,
         })
         fts_sc_next(mut p, sh, mut sc, bound, pos_mode, mut retained, mut d)?
     }
@@ -502,16 +526,36 @@ priv fn fts_lcp(a: [u8], b: [u8]) -> u64 {
     i
 }
 
+/// The varint after an entry's rowid in `.Full` detail: how long its positions
+/// are, and whether it overrides older segments.
+priv fn fts_entry_size(kind: FtsEntryKind, pos_len: u64) -> u64 {
+    (pos_len << 1u64) | (if kind == .Adds { 0u64 } else { 1u64 })
+}
+
+/// How many zero bytes follow an entry's rowid in `.Rowids` detail.
+priv fn fts_entry_marks(kind: FtsEntryKind) -> u64 {
+    match kind { .Adds => 0, .Deletes => 1, .Replaces => 2 }
+}
+
+/// The bytes between an entry's rowid and its positions.
+priv fn fts_entry_head_len(detail: FtsDetail, kind: FtsEntryKind, pos_len: u64) -> u64 {
+    match detail {
+        .Full => varint_len(fts_entry_size(kind, pos_len)),
+        .Rowids => fts_entry_marks(kind),
+    }
+}
+
 priv fn fts_pb_begin_term(
     mut p: Pager,
     sh: FtsShadows,
     mut pb: FtsPageBuilder,
     tv: [u8],
     first_rowid: i64,
-    first_sz_del: u64,
+    first_kind: FtsEntryKind,
+    first_pos_len: u64,
     mut tmp: TreeWork,
 ) needs { std.sys.Fs } fails { Error } {
-    let first_entry_min = varint_len(first_rowid.to_u64()) + varint_len(first_sz_del)
+    let first_entry_min = varint_len(first_rowid.to_u64()) + fts_entry_head_len(sh.detail, first_kind, first_pos_len)
     let n_pref = if pb.term_offs.len() == 0 { 0u64 } else { fts_lcp(pb.prev_term.view_of(), tv) }
     let n_suf = tv.len - n_pref
     let hdr = (if pb.term_offs.len() == 0 { 0u64 } else { varint_len(n_pref) }) + varint_len(n_suf) + n_suf
@@ -558,14 +602,13 @@ priv fn fts_pb_push_posting(
     is_first: bool,
     rowid: i64,
     prev_rowid: i64,
-    is_del: bool,
+    kind: FtsEntryKind,
     pv: [u8],
     mut tmp: TreeWork,
 ) needs { std.sys.Fs } fails { Error } {
-    let sz_del = (pv.len << 1u64) | (if is_del { 1u64 } else { 0u64 })
     let is_abs = is_first || (pb.on_cont_page && !pb.cont_rowid_written)
     let rv = if is_abs { rowid.to_u64() } else { rowid.wrapping_sub(prev_rowid).to_u64() }
-    let need = varint_len(rv) + varint_len(sz_del)
+    let need = varint_len(rv) + fts_entry_head_len(sh.detail, kind, pv.len)
     let lim = if pb.pgsz < 65_535u64 { pb.pgsz } else { 65_535u64 }
     if !is_first && pb.buf.len() > 4 && pb.buf.len() + need + pb.footer_bytes > lim {
         fts_pb_flush(mut p, sh, mut pb, true, mut tmp)?
@@ -576,7 +619,10 @@ priv fn fts_pb_push_posting(
         pb.cont_rowid_written = true
     }
     put_varint(mut pb.buf, rv)
-    put_varint(mut pb.buf, sz_del)
+    match sh.detail {
+        .Full => put_varint(mut pb.buf, fts_entry_size(kind, pv.len)),
+        .Rowids => for _ in 0..fts_entry_marks(kind) { pb.buf.push_byte(0u8) },
+    }
 
     // Keep every varint (and `1, col` column-switch pair) intact on a single page,
     // matching SQLite's `fts5WriteAppendPoslistData`.
@@ -638,6 +684,7 @@ priv fn fts_write_seg(mut p: Pager, sh: FtsShadows, segid: u64, pgsz: u64, terms
     let pb = fts_pb_new(segid, pgsz)
     let keys = terms.ids.keys_view()
     let order = fts_posting_order(keys, terms.posts.view_of())
+    let kind: FtsEntryKind = if terms.delete { .Deletes } else { .Adds }
     let prev: i64 = 0
     for i in 0..order.len() {
         let idx = order[i].to_u64()
@@ -646,10 +693,11 @@ priv fn fts_write_seg(mut p: Pager, sh: FtsShadows, segid: u64, pgsz: u64, terms
         let pos = terms.positions.view_of()[start..post.end.to_u64()]
         let first = i == 0 || terms.posts[order[i - 1].to_u64()].term != post.term
         if first {
-            let sz_del = (pos.len << 1u64) | (if terms.delete { 1u64 } else { 0u64 })
-            fts_pb_begin_term(mut p, sh, mut pb, keys[post.term.to_u64()].view_of(), post.rowid, sz_del, mut tmp)?
+            fts_pb_begin_term(mut p, sh, mut pb, keys[post.term.to_u64()].view_of(), post.rowid, kind, pos.len, mut tmp)?
+        } else if post.rowid <= prev {
+            fail Error.Corrupt
         }
-        fts_pb_push_posting(mut p, sh, mut pb, first, post.rowid, prev, terms.delete, pos, mut tmp)?
+        fts_pb_push_posting(mut p, sh, mut pb, first, post.rowid, prev, kind, pos, mut tmp)?
         prev = post.rowid
     }
     if pb.buf.len() > 4 {
@@ -704,11 +752,10 @@ priv fn fts_sc_next(
                 if sc.dr.on_cont && is_abs { sc.dr.on_cont = false }
                 sc.prev_rowid = rowid
                 sc.first_row = false
-                let sz_del = fts_dr_varint(mut p, sh, mut sc.dr, mut d)?
-                let is_del = (sz_del & 1u64) != 0u64
-                let pos_len = sz_del >> 1u64
-                if pos_len == 0 && !is_del { fail Error.Corrupt }
-                if pos_len > MAX_RETAINED { fail Error.Corrupt }
+                let (kind, pos_len) = match sh.detail {
+                    .Full => fts_split_entry_size(fts_dr_varint(mut p, sh, mut sc.dr, mut d)?)?,
+                    .Rowids => (fts_dr_marks(mut sc.dr), 0u64),
+                }
                 if sc.poslist.cap() > 4_096 { sc.poslist = [] } else { sc.poslist.clear() }
                 let dead = if sc.tomb.n_pg > 0 {
                     let self_b = fts_sc_bytes(sc)
@@ -718,8 +765,7 @@ priv fn fts_sc_next(
                     tomb_ret -= self_b
                     hit?
                 } else { false }
-                let has_pos = pos_len > 0u64
-                let keep_here = !dead && has_pos && (pos_mode is .Keep)
+                let keep_here = !dead && pos_len > 0u64 && (pos_mode is .Keep)
                 if keep_here {
                     let self_b = fts_sc_bytes(sc)
                     let extra = if pos_len > sc.poslist.cap() { pos_len - sc.poslist.cap() } else { 0u64 }
@@ -731,8 +777,7 @@ priv fn fts_sc_next(
                 fts_dr_bytes(mut p, sh, mut sc.dr, pos_len, keep_here, mut sc.poslist, mut d)?
                 if dead { continue }
                 sc.rowid = rowid
-                sc.delete = is_del
-                sc.has_pos = has_pos
+                sc.kind = kind
                 return
             }
             if bound is .Exact {
@@ -808,7 +853,7 @@ priv fn fts_sc_open(
             },
             tomb: fts_tomb_cache_new(seg),
             ti: 0, cur_term: [], in_term: false, start_pg: 0, first_row: true, prev_rowid: 0,
-            rank, done: true, rowid: 0, delete: false, has_pos: false, poslist: [],
+            rank, done: true, rowid: 0, kind: .Adds, poslist: [],
         }
     }
     let pg = match bound {
@@ -823,7 +868,7 @@ priv fn fts_sc_open(
         },
         tomb: fts_tomb_cache_new(seg),
         ti: 0, cur_term: [], in_term: false, start_pg: pg, first_row: true, prev_rowid: 0,
-        rank, done: false, rowid: 0, delete: false, has_pos: false, poslist: [],
+        rank, done: false, rowid: 0, kind: .Adds, poslist: [],
     }
     if (try fts_sc_next(mut p, sh, mut sc, bound, pos_mode, mut tomb_ret, mut d)) is .Err(e) {
         close_segment_cursor(mut sc, mut tomb_ret)
@@ -932,9 +977,9 @@ priv fn fts_stream_merge(
         let .Some(bi) = best else { break }
         let win_term = cursors[bi].cur_term.clone()
         let win_rowid = cursors[bi].rowid
-        let win_has_pos = cursors[bi].has_pos
+        let win_kind = cursors[bi].kind
         let win_pos = std.mem.replace(mut cursors[bi].poslist, [])
-        let saw_del = cursors[bi].delete
+        let overrides = win_kind != .Adds
         let hold = win_term.len() + win_pos.len()
         let base_b = fts_cursors_bytes(cursors.view_of(), bi)?
         charge(mut base_b, hold)?
@@ -946,7 +991,7 @@ priv fn fts_stream_merge(
         while oi < cursors.len() {
             if oi != bi && !cursors[oi].done && cursors[oi].rowid == win_rowid &&
                 (std.slice.cmp<u8>(cursors[oi].cur_term.view_of(), win_term.view_of()) is .Equal) {
-                if cursors[oi].delete { saw_del = true }
+                if cursors[oi].kind != .Adds { overrides = true }
                 let base_o = fts_cursors_bytes(cursors.view_of(), oi)?
                 charge(mut base_o, hold)?
                 let budget_o = tomb_ret
@@ -959,12 +1004,10 @@ priv fn fts_stream_merge(
         let chk = tomb_ret
         charge(mut chk, hold)?
         fts_sc_check_budget(cursors.view_of(), chk)?
-        let emit_del = if !win_has_pos {
-            if drop_tombstones { continue }
-            true
-        } else {
-            if drop_tombstones { false } else { saw_del }
-        }
+        if win_kind == .Deletes && drop_tombstones { continue }
+        let kind: FtsEntryKind = if win_kind == .Deletes { .Deletes }
+            else if overrides && !drop_tombstones { .Replaces }
+            else { .Adds }
         let new_term = if !has_out_term {
             true
         } else {
@@ -978,13 +1021,12 @@ priv fn fts_stream_merge(
             }
         }
         if new_term {
-            let sz_del = (win_pos.len() << 1u64) | (if emit_del { 1u64 } else { 0u64 })
-            fts_pb_begin_term(mut p, sh, mut pb, win_term.view_of(), win_rowid, sz_del, mut tmp)?
-            fts_pb_push_posting(mut p, sh, mut pb, true, win_rowid, 0i64, emit_del, win_pos.view_of(), mut tmp)?
+            fts_pb_begin_term(mut p, sh, mut pb, win_term.view_of(), win_rowid, kind, win_pos.len(), mut tmp)?
+            fts_pb_push_posting(mut p, sh, mut pb, true, win_rowid, 0i64, kind, win_pos.view_of(), mut tmp)?
             out_term = move win_term
             has_out_term = true
         } else {
-            fts_pb_push_posting(mut p, sh, mut pb, false, win_rowid, out_prev_rowid, emit_del, win_pos.view_of(), mut tmp)?
+            fts_pb_push_posting(mut p, sh, mut pb, false, win_rowid, out_prev_rowid, kind, win_pos.view_of(), mut tmp)?
         }
         out_prev_rowid = win_rowid
         emitted = true

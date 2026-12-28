@@ -232,10 +232,7 @@ priv fn virtual_targets(mut p: Pager, cat: Catalog, id: ObjectRef, filter: Query
     let sh = fts_open_shadows_cat(cat, ft)?
     let d = decode_new()
     let _ = fts_read_config(mut p, sh, mut d)?
-    let scan_spec = match sh.content {
-        .Some(cs) => cs,
-        .None => sh.docsize,
-    }
+    let .Some(scan_spec) = fts_rowid_tree(sh) else { fail Error.Corrupt }
     let tmp = std.bytes.Bytes.new()
     if virtual_point_rowid(filter) is .Some(opt_rid) {
         if opt_rid is .Some(rid) && fts_rowid_exists(mut p, scan_spec, rid, mut d)? {

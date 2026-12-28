@@ -734,6 +734,8 @@ priv fn fts_source_relation(mut p: Pager, s: Schema, env: Scope, fi: u64, src_id
         pi += 1
     }
     let need_bm25 = plan_idx is .Some(idx) && env.fts_plans[idx].bm25_args.len() > 0
+    // SQLite scores these tables by reading each text again.
+    if need_bm25 && (ft.detail == .Rowids || ft.sizes == .Omitted) { fail Error.Unsupported }
     let rel = fts_describe_rel(ft)
     if need_bm25 { fts_append_bm25_col(mut rel, ft.cols.len()) }
     if (env.pass is .Describe) || env.describe_only { return rel }
@@ -748,16 +750,13 @@ priv fn fts_source_relation(mut p: Pager, s: Schema, env: Scope, fi: u64, src_id
             .External(name) => name,
             .Contentless | .ContentlessDelete | .Normal => {
                 let sh = fts_open_shadows_read(p, s, ft)?
+                let .Some(scan_spec) = fts_rowid_tree(sh) else { fail Error.Sql { at: 0 } }
                 let d = decode_new()
                 let _ = fts_read_config(mut p, sh, mut d)?
                 let (lo, hi): (i64, i64) = if plan_idx is .Some(pidx) && env.fts_plans[pidx].rowid_preds.len() > 0 {
                     let .Some(b) = fts_preds_bounds(env.fts_plans[pidx].rowid_preds.view_of()) else { return rel }
                     b
                 } else { (std.i64.MIN, std.i64.MAX) }
-                let scan_spec = match sh.content {
-                    .Some(cs) => cs,
-                    .None => sh.docsize,
-                }
                 let is_normal = ft.content is .Normal
                 let decoded: Vec<OwnedVal> = []
                 let c = open_cursor(p, scan_spec, .Current, .Asc)
