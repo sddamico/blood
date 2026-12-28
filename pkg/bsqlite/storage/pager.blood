@@ -308,11 +308,9 @@ pub struct Pager {
     /// Connection-local `PRAGMA trusted_schema` flag (SQLite default `true`).
     /// Enforced for non-INNOCUOUS `bm25()` in views, triggers, and `CHECK` constraints.
     priv trusted_schema: bool = true,
-    /// PRAGMA secure_delete.
     priv secure_delete: SecureDelete = .Off,
-    /// PRAGMA data_version. Moves when the snapshot is read again: after
-    /// another connection changed the file or this one switched to WAL, and not
-    /// after our own commits.
+    /// PRAGMA data_version. Moves after another connection changed the file or
+    /// this one switched to WAL, and not after our own commits.
     priv data_version: u32 = 1,
     /// SipHash key inherited from the owning `Session` (or all-zero for bare pagers).
     priv hash_key: std.crypto.SipKey,

@@ -64,9 +64,10 @@ priv fn adopt_live_wal_sidecar(mut p: Pager) needs { std.sys.Fs } fails { Error 
 }
 
 /// Discard the old snapshot, reopen it through open_base under the caller's
-/// index locks and pin, and advance the snapshot/schema epochs and data_version.
+/// index locks and pin, and advance the snapshot/schema epochs.
 priv fn reload_snapshot(mut p: Pager, access: Access) needs { std.sys.Fs } fails { Error } {
     if p.phase is .Poisoned { fail Error.Io }
+    let before = p.snap
     match p.snap.base {
         .Wal(log) => match log.map {
             .Indexed(d) => {
@@ -103,7 +104,11 @@ priv fn reload_snapshot(mut p: Pager, access: Access) needs { std.sys.Fs } fails
     p.snap.id = tick(mut p.clock)?
     p.snap.main_epoch = tick(mut p.clock)?
     p.schema_epoch = tick(mut p.clock)?
-    p.data_version = std.u32.wrapping_add(p.data_version, 1)
+    // A rollback commit always changes the header, and a leftover journal makes
+    // us reload without one. A commit to a log can leave the header as it was.
+    if before.base is .Wal || p.snap.base is .Wal || before.head != p.snap.head {
+        p.data_version = std.u32.wrapping_add(p.data_version, 1)
+    }
     if writer_access(access) { p.proof = .Needed }
 }
 

@@ -132,6 +132,30 @@ test "data_version changes after SQLite commits, not after SQLite reads" {
     }
 }
 
+test "data_version stays the same while a journal that SQLite keeps lies beside the file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !b8_has_stock() { return }
+        for journal in ["truncate", "persist"] {
+            let tmp = std.r#test.TempDir.with_prefix("data-version")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let path = dv_file(tmp, "delete")?
+            let db = Database.open_rw(path)?
+            defer Database.close(move db)
+            let seen = dv(mut db)?
+            for i in 1i64..=2 {
+                let _ = b8_stock(path, "PRAGMA journal_mode = $journal; INSERT INTO t VALUES($i)")?
+                std.test.assert_msg(std.sys.Fs.exists("$path-journal")?, journal)
+                let now = dv(mut db)?
+                std.test.assert_msg(now != seen, "$journal: SQLite wrote")
+                std.test.assert_eq("$journal: read twice", dv(mut db)?, now)
+                seen = now
+            }
+            let _ = db.exec("INSERT INTO t VALUES(3)")?
+            std.test.assert_eq("$journal: we wrote", dv(mut db)?, seen)
+        }
+    }
+}
+
 test "data_version changes when another connection switches to WAL" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         if !b8_has_stock() { return }
