@@ -1045,7 +1045,8 @@ priv fn slab_insert_gap(mut b: std.bytes.Bytes, base: u64, low: u64, usable: u64
 }
 
 @inline(always) @overflow(wrap)
-priv fn slab_reset_empty_slice(mut dst: [u8], low: u64, usable: u64) {
+priv fn slab_reset_empty_slice(mut dst: [u8], low: u64, usable: u64, fp: FreePlan) {
+    if fp.clear { std.slice.fill(mut dst[low + 12..usable], 0u8) }
     std.bytes.store_u16_be_slice(mut dst, low + 1, 0)
     std.bytes.store_u16_be_slice(mut dst, low + 3, 0)
     dst[low + 7] = 0
@@ -1053,9 +1054,9 @@ priv fn slab_reset_empty_slice(mut dst: [u8], low: u64, usable: u64) {
 }
 
 @inline
-priv fn slab_reset_empty(mut b: std.bytes.Bytes, base: u64, low: u64, usable: u64) {
+priv fn slab_reset_empty(mut b: std.bytes.Bytes, base: u64, low: u64, usable: u64, fp: FreePlan) {
     let dst = b.slice_mut(base, base + usable)
-    slab_reset_empty_slice(mut dst, low, usable)
+    slab_reset_empty_slice(mut dst, low, usable, fp)
 }
 
 /// Apply a pre-validated Remove using its FreePlan (zero freeblock walks).
@@ -1070,7 +1071,7 @@ priv fn slab_remove(mut b: std.bytes.Bytes, base: u64, low: u64, usable: u64,
     {
         let dst = b.slice_mut(base, base + usable)
         slab_apply_free_slice(mut dst, low, fp)
-        if count == 1 { slab_reset_empty_slice(mut dst, low, usable); return }
+        if count == 1 { slab_reset_empty_slice(mut dst, low, usable, fp); return }
         std.bytes.store_u16_be_slice(mut dst, low + 3, left.to_u16())
     }
     let ptr = low + width + 2 * slot
@@ -1078,11 +1079,22 @@ priv fn slab_remove(mut b: std.bytes.Bytes, base: u64, low: u64, usable: u64,
     if n != 0 { b.copy_within(base + ptr, base + ptr + 2, n) }
 }
 
+/// Zero what `fp` frees. Call it before the header changes: a plan that raises
+/// the content start holds only the new one, and the old one is read here.
+priv fn slab_clear_freed(mut dst: [u8], low: u64, fp: FreePlan) {
+    let first = fp.first.to_u64()
+    if fp.size != 0u32 { std.slice.fill(mut dst[first..first + fp.size.to_u64()], 0u8); return }
+    let content = std.bytes.load_u16_be(dst, low + 5u64).to_u64()
+    // 0 means 65,536, where no cell is left to free.
+    if content != 0u64 && content < first { std.slice.fill(mut dst[content..first], 0u8) }
+}
+
 /// Fused free + O(1) allocation when the newly freed block itself is reused (`SelfUnlink`/`SelfShrink`)
 /// or allocation comes directly from the unallocated gap (`Gap`), avoiding both a second
 /// freeblock-list walk and store-to-load forwarding stalls on the just-written header.
 @inline(always) @overflow(wrap)
 priv fn slab_apply_free_slice(mut dst: [u8], low: u64, fp: FreePlan) {
+    if fp.clear { slab_clear_freed(mut dst, low, fp) }
     if fp.write_frags { dst[low + 7u64] = fp.frags }
     if fp.size == 0u32 {
         let end = fp.first.to_u64()
@@ -1109,6 +1121,7 @@ priv fn slab_free_and_alloc(mut b: std.bytes.Bytes, base: u64, low: u64, usable:
             let top = fp.first.to_u64()
             if top > usable || gap + 2 + nbyte > top { fail Error.Corrupt }
             let at = top - nbyte
+            if fp.clear { slab_clear_freed(mut dst, low, fp) }
             if fp.write_frags { dst[low + 7u64] = fp.frags }
             std.bytes.store_u16_be_slice(mut dst, low + 1u64, fp.after.to_u16())
             std.bytes.store_u16_be_slice(mut dst, low + 5u64, (if at == MAX_PAGE_SIZE { 0u64 } else { at }).to_u16())
@@ -1131,6 +1144,7 @@ priv fn slab_free_and_alloc(mut b: std.bytes.Bytes, base: u64, low: u64, usable:
     if kind is .SelfUnlink {
         let cur_frags = if fp.write_frags { fp.frags.to_u64() } else { dst[low + 7u64].to_u64() }
         if x >= 4 || cur_frags > MAX_FRAG_FAST || first == link || (link != low + 1 && (link < low + 8 || link + 4 > usable)) { fail Error.Corrupt }
+        if fp.clear { slab_clear_freed(mut dst, low, fp) }
         std.bytes.store_u16_be_slice(mut dst, link, fp.after.to_u16())
         if x != 0 || fp.write_frags { dst[low + 7u64] = (cur_frags + x).to_u8() }
         return first
@@ -1138,6 +1152,7 @@ priv fn slab_free_and_alloc(mut b: std.bytes.Bytes, base: u64, low: u64, usable:
     if x < 4 { fail Error.Corrupt }
     let pos = first + x
     if pos > max_pc || pos < gap + 2 || (first != link && link != low + 1 && (link < low + 8 || link + 4 > usable)) { fail Error.Corrupt }
+    if fp.clear { slab_clear_freed(mut dst, low, fp) }
     if fp.write_frags { dst[low + 7u64] = fp.frags }
     if first != link { std.bytes.store_u16_be_slice(mut dst, link, fp.first.to_u16()) }
     std.bytes.store_u32_be_slice(mut dst, first, (fp.after << 16u32) | x.to_u32())
@@ -1178,7 +1193,7 @@ priv fn slab_apply(mut io: SlabBytes, low: u64, usable: u64, op: SlabOp, cell: [
             } else {
                 if drops {
                     slab_apply_free(mut io.bytes, io.base, low, fp)
-                    if count == 1 { slab_reset_empty(mut io.bytes, io.base, low, usable) }
+                    if count == 1 { slab_reset_empty(mut io.bytes, io.base, low, usable, fp) }
                 }
                 slab_alloc_proved(mut io.bytes, io.base, low, usable, width, left, nbyte)?
             }

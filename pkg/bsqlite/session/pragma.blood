@@ -40,6 +40,7 @@ enum PragmaOp {
     Threads,
     TrustedSchema, SetTrustedSchema(bool),
     BsqliteFastPaths, SetBsqliteFastPaths(bool),
+    SecureDelete, SetSecureDelete(SecureDelete),
 }
 
 fn PragmaOp.writes(op: PragmaOp) -> bool {
@@ -103,6 +104,7 @@ priv fn parse_pragma_inner(sql: [u8]) -> PragmaOp fails { Error } {
         if name_eq(name, "threads") { return .Threads }
         if name_eq(name, "trusted_schema") { return .TrustedSchema }
         if name_eq(name, "bsqlite_fast_paths") { return .BsqliteFastPaths }
+        if name_eq(name, "secure_delete") { return .SecureDelete }
         fail Error.Unsupported
     }
     p.pos += 1
@@ -149,6 +151,9 @@ priv fn parse_pragma_inner(sql: [u8]) -> PragmaOp fails { Error } {
         // In WAL mode OFF skips the commit drain like NORMAL (checkpoints still
         // drain); in DELETE mode NORMAL keeps 3 syncs and OFF skips all syncs.
         if name_eq(text, "off") || text == "0" { return .SetSynchronous(.Off) }
+    } else if name_eq(name, "secure_delete") {
+        if name_eq(text, "fast") { return .SetSecureDelete(.Fast) }
+        return .SetSecureDelete(if !negative && pragma_bool(text) { .On } else { .Off })
     } else if name_eq(name, "locking_mode") {
         // SQLite answers the current mode for any other word.
         if name_eq(text, "exclusive") { return .SetLockingMode(true) }
@@ -307,6 +312,7 @@ priv fn pragma_labels(op: PragmaOp) -> Vec<str> {
         .Threads => ["threads"],
         .TrustedSchema => ["trusted_schema"],
         .BsqliteFastPaths | .SetBsqliteFastPaths => ["bsqlite_fast_paths"],
+        .SecureDelete | .SetSecureDelete => ["secure_delete"],
         .SetSynchronous | .SetUserVersion | .SetApplicationId | .SetPageSize | .SetCacheSize |
             .SetFullfsync | .SetTempStore | .SetTrustedSchema => [],
     }

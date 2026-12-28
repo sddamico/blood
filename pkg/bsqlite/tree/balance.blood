@@ -310,7 +310,7 @@ priv fn bl_grow_right(mut p: Pager, spec: TreeSpec, edge: RightEdge, id: i64, mu
     push_be32(mut tmp.divider, edge.page.raw)
     put_varint(mut tmp.divider, fence.to_u64())
     // Append the divider and redirect the right child in one patch.
-    if plan_node(bytes, parent.page, p.pool.geometry, spec, n, .Insert(n.count), tmp.divider.view_of(), mut tmp.out)? {
+    if plan_node(bytes, parent.page, p.pool.geometry, spec, n, .Insert(n.count), tmp.divider.view_of(), .Kept, mut tmp.out)? {
         let src = tmp.out.bytes.len().to_u32()
         push_be32(mut tmp.out.bytes, page.raw)
         tmp.out.ops.push(Op.Copy((page_header_off(parent.page.raw) + 8).to_u32(), src, 4))

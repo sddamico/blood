@@ -129,7 +129,7 @@ priv fn w8_page_op_churn(pid_raw: u32, usable: u64, mut t: std.Tape) fails { Err
         } else {
             .Swap(slot)
         }
-        let want = fd_image(page.view_of(), low, usable, n, edit, cell.view_of(), mut ref_img)?
+        let want = fd_image(page.view_of(), low, usable, n, edit, cell.view_of(), .Kept, mut ref_img)?
         let sc = if edit is .Swap(s) {
             let beg = std.bytes.load_u16_be(page.view_of(), n.first.to_u64() + 2 * s.to_u64()).to_u64()
             let (_, end, whole) = ne_span(page.view_of()[low..usable], low, beg, usable)?
@@ -294,7 +294,7 @@ test "slab_check_swap_known and plan_defrag_image handle frags > 57 first-fit sl
     let cell10 = std.bytes.Bytes.new()
     cell_body(.TableLeaf, .Some(4), pay8, .None, 512, mut cell10)?
     let ref_img = std.bytes.Bytes.new()
-    assert fd_image(b2.view_of(), 0, 512, n2, .Swap(3), cell10.view_of(), mut ref_img)?
+    assert fd_image(b2.view_of(), 0, 512, n2, .Swap(3), cell10.view_of(), .Kept, mut ref_img)?
     assert std.slice.cmp<u8>(out_img.view_of(), ref_img.view_of()) is .Equal
 
     // Case B: nbyte=8 -> fb1 slack = 4 >= 4 -> takes .Direct without defrag, matching fd_image!
@@ -307,7 +307,7 @@ test "slab_check_swap_known and plan_defrag_image handle frags > 57 first-fit sl
     w8_apply_swap_known(mut copy_b, 0, 512, n2, 3, beg2, same2, fp2, 4, pay6)?
     let cell8 = std.bytes.Bytes.new()
     cell_body(.TableLeaf, .Some(4), pay6, .None, 512, mut cell8)?
-    assert fd_image(b2.view_of(), 0, 512, n2, .Swap(3), cell8.view_of(), mut ref_img)?
+    assert fd_image(b2.view_of(), 0, 512, n2, .Swap(3), cell8.view_of(), .Kept, mut ref_img)?
     assert std.slice.cmp<u8>(copy_b.view_of(), ref_img.view_of()) is .Equal
 
     // Case C: corrupt tail freeblock (cycle back to 30) must fail Corrupt even when can_gap is true.
@@ -345,7 +345,7 @@ priv fn w8_remove_counted_walk(mut t: std.Tape) fails { Error } {
         cell_body(.TableLeaf, .Some((i + 1).to_i64()), payload.view_of(), .None, 512, mut cell)?
         let img = std.bytes.Bytes.new()
         let n = check_node(page.view_of(), pg(3), g, root_spec, mut check)?
-        if fd_image(page.view_of(), 0, 512, n, .Insert(i.to_u32()), cell.view_of(), mut img)? {
+        if fd_image(page.view_of(), 0, 512, n, .Insert(i.to_u32()), cell.view_of(), .Kept, mut img)? {
             page.copy_from_slice(0, img.view_of(), 0, 512)
         }
     }
@@ -768,7 +768,7 @@ test "slab_check_swap_known defensive bounds, tr_append_now top>usable, reserved
     assert plan_defrag_image(p_res.view_of(), pg(3), g_res, n_res, .Swap(3), .Leaf(4), pay8, mut out_img)? is .Packed
     let cell10 = std.bytes.Bytes.new()
     cell_body(.TableLeaf, .Some(4), pay8, .None, 480, mut cell10)?
-    assert fd_image(p_res.view_of(), 0, 480, n_res, .Swap(3), cell10.view_of(), mut ref_img)?
+    assert fd_image(p_res.view_of(), 0, 480, n_res, .Swap(3), cell10.view_of(), .Kept, mut ref_img)?
     assert std.slice.cmp<u8>(out_img.view_of(), ref_img.view_of()) is .Equal
 
     // 65536-byte page: raw content header word == 0 means 65536; swap last cell to fill and verify.
@@ -786,7 +786,7 @@ test "slab_check_swap_known defensive bounds, tr_append_now top>usable, reserved
     copy64.push_bytes(p64.view_of())
     w8_apply_swap_known(mut copy64, 0, 65536, n64, 0, beg64, same64, fp64, 1, pay8)?
     cell_body(.TableLeaf, .Some(1), pay8, .None, 65536, mut cell10)?
-    assert fd_image(p64.view_of(), 0, 65536, n64, .Swap(0), cell10.view_of(), mut ref_img)?
+    assert fd_image(p64.view_of(), 0, 65536, n64, .Swap(0), cell10.view_of(), .Kept, mut ref_img)?
     assert std.slice.cmp<u8>(copy64.view_of(), ref_img.view_of()) is .Equal
     // Also remove the sole cell -> raw content word becomes 0 (65536).
     slab_remove(mut copy64, 0, 0, 65536, 8, 1, 0, FreePlan { link: 0, first: 65536, after: 0, size: 0, frags: 0, write_frags: false })?
@@ -806,7 +806,7 @@ test "slab_check_swap_known defensive bounds, tr_append_now top>usable, reserved
     let nd64 = check_node(d64.view_of(), pg(3), g64, spec, mut check)?
     assert plan_defrag_image(d64.view_of(), pg(3), g64, nd64, .Swap(3), .Leaf(4), pay8, mut out_img)? is .Packed
     cell_body(.TableLeaf, .Some(4), pay8, .None, 65536, mut cell10)?
-    assert fd_image(d64.view_of(), 0, 65536, nd64, .Swap(3), cell10.view_of(), mut ref_img)?
+    assert fd_image(d64.view_of(), 0, 65536, nd64, .Swap(3), cell10.view_of(), .Kept, mut ref_img)?
     assert std.slice.cmp<u8>(out_img.view_of(), ref_img.view_of()) is .Equal
 }
 
@@ -886,7 +886,7 @@ test "slab_check_remove_known matches uncached and keeps every 16-lane hint on a
             cell_body(.TableLeaf, .Some((i + 1u64).to_i64()), payload.view_of(), .None, psize, mut cell)?
             let img = std.bytes.Bytes.new()
             let n = check_node(page.view_of(), pg(3), g, root_spec, mut check)?
-            if fd_image(page.view_of(), 0, psize, n, .Insert(i.to_u32()), cell.view_of(), mut img)? {
+            if fd_image(page.view_of(), 0, psize, n, .Insert(i.to_u32()), cell.view_of(), .Kept, mut img)? {
                 page.copy_from_slice(0, img.view_of(), 0, psize)
             } else {
                 break

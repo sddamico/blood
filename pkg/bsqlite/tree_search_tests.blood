@@ -323,7 +323,7 @@ test "slab_check_swap_into alloc_kind 0/1/2/3, count==1 swap, forged hints and r
     let got = std.bytes.Bytes.new(); got.push_bytes(p.view_of())
     w8_apply_swap_known(mut got, 0, 512, n, 1, 440, false, fp, 2, pay36.view_of())?
     cell_body(.TableLeaf, .Some(2), pay36.view_of(), .None, 512, mut cell_buf)?
-    assert fd_image(p.view_of(), 0, 512, n, .Swap(1), cell_buf.view_of(), mut ref_img)?
+    assert fd_image(p.view_of(), 0, 512, n, .Swap(1), cell_buf.view_of(), .Kept, mut ref_img)?
     assert std.slice.cmp<u8>(got.view_of(), ref_img.view_of()) is .Equal
 
     // Case B: alloc_kind == 2 (shrink unmerged self freeblock, x >= 4).
@@ -334,7 +334,7 @@ test "slab_check_swap_into alloc_kind 0/1/2/3, count==1 swap, forged hints and r
     got.clear(); got.push_bytes(p.view_of())
     w8_apply_swap_known(mut got, 0, 512, n, 1, 440, false, fp, 2, pay28.view_of())?
     cell_body(.TableLeaf, .Some(2), pay28.view_of(), .None, 512, mut cell_buf)?
-    assert fd_image(p.view_of(), 0, 512, n, .Swap(1), cell_buf.view_of(), mut ref_img)?
+    assert fd_image(p.view_of(), 0, 512, n, .Swap(1), cell_buf.view_of(), .Kept, mut ref_img)?
     assert std.slice.cmp<u8>(got.view_of(), ref_img.view_of()) is .Equal
 
     // Case C: alloc_kind == 3 with fp.size == 0 (slot 2 touches content=400, grows to 50B).
@@ -344,7 +344,7 @@ test "slab_check_swap_into alloc_kind 0/1/2/3, count==1 swap, forged hints and r
     got.clear(); got.push_bytes(p.view_of())
     w8_apply_swap_known(mut got, 0, 512, n, 2, 400, false, fp, 3, pay48.view_of())?
     cell_body(.TableLeaf, .Some(3), pay48.view_of(), .None, 512, mut cell_buf)?
-    assert fd_image(p.view_of(), 0, 512, n, .Swap(2), cell_buf.view_of(), mut ref_img)?
+    assert fd_image(p.view_of(), 0, 512, n, .Swap(2), cell_buf.view_of(), .Kept, mut ref_img)?
     assert std.slice.cmp<u8>(got.view_of(), ref_img.view_of()) is .Equal
 
     // Case D: alloc_kind == 3 with fp.size != 0 (slot 1 interior 40B, grows to 50B -> gap).
@@ -353,7 +353,7 @@ test "slab_check_swap_into alloc_kind 0/1/2/3, count==1 swap, forged hints and r
     got.clear(); got.push_bytes(p.view_of())
     w8_apply_swap_known(mut got, 0, 512, n, 1, 440, false, fp, 2, pay48.view_of())?
     cell_body(.TableLeaf, .Some(2), pay48.view_of(), .None, 512, mut cell_buf)?
-    assert fd_image(p.view_of(), 0, 512, n, .Swap(1), cell_buf.view_of(), mut ref_img)?
+    assert fd_image(p.view_of(), 0, 512, n, .Swap(1), cell_buf.view_of(), .Kept, mut ref_img)?
     assert std.slice.cmp<u8>(got.view_of(), ref_img.view_of()) is .Equal
 
     // Case E: merged self-fit (slot 0 at 480..512 merges with adjacent freeblock 440..480 -> 72B, alloc_kind == 2).
@@ -364,7 +364,7 @@ test "slab_check_swap_into alloc_kind 0/1/2/3, count==1 swap, forged hints and r
     let got2 = std.bytes.Bytes.new(); got2.push_bytes(got.view_of())
     w8_apply_swap_known(mut got2, 0, 512, n_got, 0, 480, false, fp, 1, pay20.view_of())?
     cell_body(.TableLeaf, .Some(1), pay20.view_of(), .None, 512, mut cell_buf)?
-    assert fd_image(got.view_of(), 0, 512, n_got, .Swap(0), cell_buf.view_of(), mut ref_img)?
+    assert fd_image(got.view_of(), 0, 512, n_got, .Swap(0), cell_buf.view_of(), .Kept, mut ref_img)?
     assert std.slice.cmp<u8>(got2.view_of(), ref_img.view_of()) is .Equal
 
     // Case E2: alloc_kind == 0 (non-adjacent earlier freeblock wins -> slab_alloc_proved shrink with put_u32_be).
@@ -382,7 +382,7 @@ test "slab_check_swap_into alloc_kind 0/1/2/3, count==1 swap, forged hints and r
     let p4c = std.bytes.Bytes.new(); p4c.push_bytes(p4.view_of())
     w8_apply_swap_known(mut p4c, 0, 512, n4b, 0, 480, false, fp, 1, pay20.view_of())?
     cell_body(.TableLeaf, .Some(1), pay20.view_of(), .None, 512, mut cell_buf)?
-    assert fd_image(p4.view_of(), 0, 512, n4b, .Swap(0), cell_buf.view_of(), mut ref_img)?
+    assert fd_image(p4.view_of(), 0, 512, n4b, .Swap(0), cell_buf.view_of(), .Kept, mut ref_img)?
     assert std.slice.cmp<u8>(p4c.view_of(), ref_img.view_of()) is .Equal
     let (fnxt, fsz) = ne_fb_pair(p4c.view_of(), 410)
     assert fnxt == 480 && fsz == 18
@@ -427,7 +427,7 @@ test "slab_check_swap_into alloc_kind 0/1/2/3, count==1 swap, forged hints and r
     let pr2 = std.bytes.Bytes.new(); pr2.push_bytes(pr.view_of())
     w8_apply_swap_known(mut pr2, 0, 480, nr, 1, 450, false, fp, 2, p20.view_of())?
     cell_body(.TableLeaf, .Some(2), p20.view_of(), .None, 480, mut cell_buf)?
-    assert fd_image(pr.view_of(), 0, 480, nr, .Swap(1), cell_buf.view_of(), mut ref_img)?
+    assert fd_image(pr.view_of(), 0, 480, nr, .Swap(1), cell_buf.view_of(), .Kept, mut ref_img)?
     assert std.slice.cmp<u8>(pr2.view_range(0, 480), ref_img.view_range(0, 480)) is .Equal
 
     let g64 = geometry(65536, 0)?
@@ -442,7 +442,7 @@ test "slab_check_swap_into alloc_kind 0/1/2/3, count==1 swap, forged hints and r
     let p64b = std.bytes.Bytes.new(); p64b.push_bytes(p64.view_of())
     w8_apply_swap_known(mut p64b, 0, 65536, n64, 1, 65516, false, fp, 2, p10.view_of())?
     cell_body(.TableLeaf, .Some(2), p10.view_of(), .None, 65536, mut cell_buf)?
-    assert fd_image(p64.view_of(), 0, 65536, n64, .Swap(1), cell_buf.view_of(), mut ref_img)?
+    assert fd_image(p64.view_of(), 0, 65536, n64, .Swap(1), cell_buf.view_of(), .Kept, mut ref_img)?
     assert std.slice.cmp<u8>(p64b.view_of(), ref_img.view_of()) is .Equal
 }
 

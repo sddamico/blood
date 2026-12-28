@@ -138,6 +138,7 @@ priv fn free_page(mut p: Pager, move page: Detached) needs { std.sys.Fs } fails 
     let h = header(p)
     let g = p.pool.geometry
     if h.freelist_pages == std.u32.MAX { fail Error.Corrupt }
+    if p.secure_delete is .On { sp_write(mut p, id, .Existing, .Fill(0, g.usable.to_u32(), 0))? }
     if h.freelist_trunk != 0 {
         let trunk = sp_ref(p, h.freelist_trunk)?
         if trunk == id { fail Error.Corrupt }

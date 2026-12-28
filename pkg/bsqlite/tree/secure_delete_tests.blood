@@ -1,0 +1,319 @@
+namespace bsqlite
+
+/// A database file, read without any of the package's own code. `needed` says
+/// which bytes belong to the file's structure or to live content.
+priv struct SdFile {
+    image: Vec<u8>,
+    size: u64,
+    needed: Vec<bool>,
+    seen: Vec<bool>,
+}
+
+priv fn sd_be(image: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..n { v = (v << 8) | image[at + k].to_u64() }
+    v
+}
+
+/// The varint at `at`, and where it ends.
+priv fn sd_varint(image: [u8], at: u64) -> (u64, u64) {
+    let v: u64 = 0
+    for k in 0u64..8 {
+        let b = image[at + k].to_u64()
+        v = (v << 7) | (b & 0x7f)
+        if b < 0x80 { return (v, at + k + 1) }
+    }
+    ((v << 8) | image[at + 8].to_u64(), at + 9)
+}
+
+priv fn SdFile.need(mut f: SdFile, at: u64, n: u64) {
+    for k in at..at + n { f.needed[k] = true }
+}
+
+/// Start on page `id`, which nothing else may use.
+priv fn SdFile.enter(mut f: SdFile, id: u64) -> u64 {
+    assert id != 0 && !f.seen[id - 1]
+    f.seen[id - 1] = true
+    (id - 1) * f.size
+}
+
+priv fn SdFile.overflow(mut f: SdFile, first: u64, bytes: u64) {
+    let (id, left) = (first, bytes)
+    while left != 0 {
+        let base = f.enter(id)
+        let here = std.num.min(left, f.size - 4)
+        f.need(base, 4 + here)
+        id = sd_be(f.image.view_of(), base, 4)
+        left -= here
+    }
+    assert id == 0
+}
+
+/// Bytes of a payload that the page holds, as the file format defines them.
+priv fn sd_local(kind: u8, total: u64, usable: u64) -> u64 {
+    let most = if kind == 13 { usable - 35 } else { (usable - 12) * 64 / 255 - 23 }
+    if total <= most { return total }
+    let least = (usable - 12) * 32 / 255 - 23
+    let k = least + (total - least) % (usable - 4)
+    if k <= most { k } else { least }
+}
+
+priv fn SdFile.tree(mut f: SdFile, root: u64) {
+    let pages: Vec<u64> = [root]
+    while pages.len() != 0 {
+        let id = pages.pop() catch { NotFound { .. } => return }
+        let base = f.enter(id)
+        let head = if id == 1 { 100 } else { base }
+        if id == 1 { f.need(0, 100) }
+        let kind = f.image[head]
+        let branch = kind == 2 || kind == 5
+        let width: u64 = if branch { 12 } else { 8 }
+        let count = sd_be(f.image.view_of(), head + 3, 2)
+        f.need(head, width + 2 * count)
+        if branch { pages.push(sd_be(f.image.view_of(), head + 8, 4)) }
+        for i in 0..count {
+            let cell = base + sd_be(f.image.view_of(), head + width + 2 * i, 2)
+            let at = cell
+            if branch { pages.push(sd_be(f.image.view_of(), at, 4)); at += 4 }
+            let total: u64 = 0
+            if kind != 5 {
+                let (bytes, next) = sd_varint(f.image.view_of(), at)
+                total = bytes
+                at = next
+            }
+            if kind == 5 || kind == 13 { at = sd_varint(f.image.view_of(), at).1 }
+            let local = sd_local(kind, total, f.size)
+            at += local
+            if local < total {
+                f.overflow(sd_be(f.image.view_of(), at, 4), total - local)
+                at += 4
+            }
+            f.need(cell, std.num.max(4, at - cell))
+        }
+        let block = sd_be(f.image.view_of(), head + 1, 2)
+        while block != 0 {
+            f.need(base + block, 4)
+            block = sd_be(f.image.view_of(), base + block, 2)
+        }
+        // SQLite leaves the pointers of removed cells behind the others, too.
+        let at = head + width + 2 * count
+        while at + 2 <= base + f.size {
+            let ptr = sd_be(f.image.view_of(), at, 2)
+            if ptr < 8 || ptr >= f.size { break }
+            f.need(at, 2)
+            at += 2
+        }
+    }
+}
+
+/// Free pages are clear, except for the list of them.
+priv fn SdFile.freelist(mut f: SdFile, setting: SecureDelete) {
+    let trunk = sd_be(f.image.view_of(), 32, 4)
+    let pages = f.image.len() / f.size
+    while trunk != 0 {
+        let base = f.enter(trunk)
+        let count = sd_be(f.image.view_of(), base + 4, 4)
+        for k in 0..count {
+            let leaf = f.enter(sd_be(f.image.view_of(), base + 8 + 4 * k, 4))
+            if setting is .Fast { f.need(leaf, f.size) }
+        }
+        f.need(base, 8 + 4 * count)
+        if setting is .Fast { f.need(base, f.size) }
+        // So are the numbers of pages that were taken from the list.
+        let at = base + 8 + 4 * count
+        while at + 4 <= base + f.size {
+            let id = sd_be(f.image.view_of(), at, 4)
+            if id < 2 || id > pages { break }
+            f.need(at, 4)
+            at += 4
+        }
+        trunk = sd_be(f.image.view_of(), base, 4)
+    }
+}
+
+priv fn SdFile.leftover(f: SdFile) -> Option<str> {
+    for i in 0..f.image.len() {
+        if f.image[i] != 0 && !f.needed[i] { return .Some("page ${i / f.size + 1} has ${f.image[i]} at ${i % f.size}") }
+    }
+    .None
+}
+
+priv fn sd_file(move image: Vec<u8>, size: u64) -> SdFile {
+    let (bytes, pages) = (image.len(), image.len() / size)
+    SdFile { image: move image, size, needed: Vec.filled<bool>(bytes, false), seen: Vec.filled<bool>(pages, false) }
+}
+
+/// The first byte of the leaf `page`, numbered `id`, that is neither needed nor zero.
+priv fn sd_page_leftover(page: [u8], id: u32) -> Option<str> {
+    let image = Vec.filled<u8>(page.len * (id.to_u64() - 1), 0)
+    for b in page { image.push(b) }
+    let f = sd_file(move image, page.len)
+    f.tree(id.to_u64())
+    f.leftover()
+}
+
+/// The first byte of a database that is neither needed nor zero.
+priv fn sd_leftover(image: Vec<u8>, roots: [i64], setting: SecureDelete) -> Option<str> {
+    let raw = sd_be(image.view_of(), 16, 2)
+    let f = sd_file(image.clone(), if raw == 1 { 65536u64 } else { raw })
+    f.tree(1)
+    for root in roots { f.tree(root.to_u64()) }
+    f.freelist(setting)
+    for i in 0..f.seen.len() { if !f.seen[i] { return .Some("page ${i + 1} belongs to nothing") } }
+    f.leftover()
+}
+
+/// The marker of each text in `bytes`: `tag`, a number and an x.
+priv fn sd_markers(bytes: [u8], tag: str) -> Set<u64> {
+    let found: Set<u64> = Set.new<u64>()
+    let i: u64 = 0
+    while i + 2 < bytes.len {
+        if bytes[i] != tag.byte(0) || bytes[i + 1] != tag.byte(1) { i += 1; continue }
+        i += 2
+        let (n, digits) = (0u64, 0u64)
+        while i < bytes.len && bytes[i] >= '0' && bytes[i] <= '9' && digits < 9 {
+            n = n * 10 + (bytes[i] - '0').to_u64()
+            i += 1
+            digits += 1
+        }
+        if digits != 0 && i < bytes.len && bytes[i] == 'x' { let _ = found.insert(n) }
+    }
+    found
+}
+
+priv const SD_R: str = "CREATE TABLE r(id INTEGER PRIMARY KEY, a TEXT, n INT); CREATE INDEX r_a ON r(a)"
+priv const SD_W: str = "CREATE TABLE w(k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID"
+priv const SD_F: str = "CREATE VIRTUAL TABLE f USING fts5(x)"
+
+priv fn sd_run(mut db: Database, sql: str, params: Vec<OwnedVal>) needs { std.sys.Fs } fails { Error } {
+    let st = db.prepare(sql)?
+    let ran = try {
+        for i in 0..params.len() { st.bind(i.to_u32() + 1, params[i])? }
+        while st.step(mut db)? is .Row {}
+    }
+    checked_finish(move st, mut db)?
+    ran?
+}
+
+@derive(Copy)
+priv struct SdTrial {
+    size: u64,
+    setting: SecureDelete,
+    /// The number of the last text.
+    texts: u64 = 0,
+}
+
+/// A text of its own, from a few bytes to several pages.
+priv fn SdTrial.text(mut s: SdTrial, tag: str, mut t: std.Tape) -> OwnedVal {
+    s.texts += 1
+    let most = match t.pick(8) {
+        0 => s.size * 2 + s.size / 2,
+        1 | 2 => s.size / 2,
+        3 | 4 => s.size / 8,
+        _ => 40u64,
+    }
+    let word = "$tag${s.texts}x "
+    let out = word.clone()
+    let len = t.uint_span(1, most)
+    while out.len() < len { out.push(word) }
+    OwnedVal.text(out)
+}
+
+priv fn SdTrial.step(mut s: SdTrial, mut db: Database, mut t: std.Tape) needs { std.sys.Fs } fails { Error } {
+    let id = OwnedVal.Int(t.int_span(1, 30))
+    let ints: [i64; 8] = [0, 1, -3, 200, 40_000, 9_000_000, 3_000_000_000, 5_000_000_000_000_000]
+    let n = OwnedVal.Int(ints[t.pick(8)])
+    match t.pick(26) {
+        0 | 1 | 2 | 3 | 4 | 5 => sd_run(mut db, "INSERT OR REPLACE INTO r(id, a, n) VALUES(?1, ?2, ?3)", [id, s.text("zq", mut t), n])?
+        6 | 7 => sd_run(mut db, "UPDATE r SET a = ?2 WHERE id = ?1", [id, s.text("zq", mut t)])?
+        8 | 9 | 10 => sd_run(mut db, "UPDATE r SET n = ?2 WHERE id = ?1", [id, n])?
+        11 | 12 | 13 => sd_run(mut db, "DELETE FROM r WHERE id = ?1", [id])?
+        14 => sd_run(mut db, "DELETE FROM r WHERE id > ?1", [id])?
+        15 | 16 | 17 => sd_run(mut db, "INSERT INTO w(k, v) VALUES(?1, ?2)", [s.text("zq", mut t), s.text("zq", mut t)])?
+        18 => sd_run(mut db, "UPDATE w SET v = ?1 WHERE k = (SELECT min(k) FROM w)", [s.text("zq", mut t)])?
+        19 => sd_run(mut db, "DELETE FROM w WHERE k = (SELECT max(k) FROM w)", [])?
+        20 | 21 => sd_run(mut db, "INSERT INTO f(x) VALUES(?1)", [s.text("fq", mut t)])?
+        22 => sd_run(mut db, "DELETE FROM f WHERE rowid = ?1", [id])?
+        23 => sd_run(mut db, "INSERT INTO r(a, n) SELECT a, n FROM r LIMIT 20", [])?
+        24 => { let _ = db.exec("DROP TABLE r; $SD_R")? }
+        _ => { let _ = db.exec("DROP TABLE f; $SD_F")? }
+    }
+}
+
+/// What the file holds beside its live content, if anything.
+priv fn SdTrial.leftover(s: SdTrial, mut db: Database, path: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+    let image = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Error.Io }
+    let roots = fts_t_ids(mut db, "SELECT rootpage FROM sqlite_schema WHERE rootpage > 0", [])?
+    if sd_leftover(image, roots.view_of(), s.setting) is .Some(found) { return .Some(found) }
+    if s.setting is .Fast { return .None }
+
+    let live: Set<u64> = Set.new<u64>()
+    let texts = db.query("SELECT a FROM r UNION ALL SELECT k FROM w UNION ALL SELECT v FROM w")?
+    for row in texts.rows {
+        if row.vals[0] is .Text(bytes) { for n in sd_markers(bytes.view_of(), "zq").items_view() { let _ = live.insert(n) } }
+    }
+    for n in sd_markers(image.view_of(), "zq").items_view() {
+        if !live.contains(n) { return .Some("deleted text $n") }
+    }
+    .None
+}
+
+priv struct SdSetup { size: u64, journal: str, fast_paths: bool, setting: SecureDelete }
+
+/// Change three tables at random, and look at the file after each commit.
+priv fn sd_trial(setup: SdSetup, mut t: std.Tape) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let tmp = std.r#test.TempDir.with_prefix("secure-delete") catch { std.sys.IoError { .. } => fail Error.Corrupt }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = std.r#test.TempDir.path(tmp)
+    let path = "$dir/s.db"
+    let db = Database.open_rw(path)?
+    defer Database.close(move db)
+    let _ = db.exec("PRAGMA page_size = ${setup.size}; PRAGMA synchronous = OFF; PRAGMA bsqlite_fast_paths = ${if setup.fast_paths { "on" } else { "off" }}")?
+    let _ = db.exec("PRAGMA secure_delete = ${secure_delete_number(setup.setting)}")?
+    if setup.setting is .Fast { let _ = db.exec("PRAGMA secure_delete = fast")? }
+    let _ = db.exec("$SD_R; $SD_W; $SD_F; PRAGMA journal_mode = ${setup.journal}")?
+    let s = SdTrial { size: setup.size, setting: setup.setting }
+    for _ in 0..t.uint_span(4, 20) {
+        let _ = db.exec("BEGIN")?
+        for _ in 0..=t.pick(12) { s.step(mut db, mut t)? }
+        let _ = db.exec(if t.pick(8) == 0 { "ROLLBACK" } else { "COMMIT" })?
+        if s.leftover(mut db, path)? is .Some(found) { return .Some(found) }
+    }
+    let _ = db.exec("DROP TABLE f")?
+    if s.leftover(mut db, path)? is .Some(found) { return .Some(found) }
+    let image = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Error.Io }
+    if setup.setting is .On && sd_markers(image.view_of(), "fq").len() != 0 { return .Some("deleted text of f") }
+    let sound = db.query("PRAGMA integrity_check")?.rows[0].vals[0] is .Text(said) && said.view_of() == b"ok"
+    if sound { .None } else { .Some("not sound") }
+}
+
+test "secure_delete leaves nothing of what was deleted in the file" (seed: u64) {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        verify.property(seed: seed, trials: 6, shrink_replays: 60) { mut t =>
+            let sizes: [u64; 4] = [512, 1024, 4096, 65536]
+            let setup = SdSetup {
+                size: sizes[t.pick(4)], journal: if t.bool() { "wal" } else { "delete" }, fast_paths: t.pick(4) != 0,
+                setting: if t.pick(4) == 0 { SecureDelete.Fast } else { SecureDelete.On },
+            }
+            match (try sd_trial(setup, mut t)) {
+                .Ok(.None) => true,
+                .Ok(.Some(left)) => { t.show<str>("left", left); t.show<u64>("page size", setup.size); false }
+                .Err(e) => { t.show<Error>("error", e); false }
+            }
+        }
+    }
+}
+
+test "without secure_delete the same check finds what was deleted" (seed: u64) {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let missed: u64 = 0
+        verify.property(seed: seed, trials: 4, shrink_replays: 0) { mut t =>
+            let sizes: [u64; 4] = [512, 1024, 4096, 65536]
+            let setup = SdSetup { size: sizes[t.pick(4)], journal: "delete", fast_paths: t.bool(), setting: .Off }
+            if !((try sd_trial(setup, mut t)) is .Ok(.Some(_))) { missed += 1 }
+            true
+        }
+        assert missed == 0
+    }
+}

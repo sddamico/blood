@@ -737,3 +737,46 @@ test "PRAGMA integrity_check verifies 2049+ row out-of-order indexes on read-onl
         }
     }
 }
+
+test "PRAGMA secure_delete reads its values as SQLite does, and answers the setting" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/sd.db", "/")?
+        defer Database.close(move db)
+        assert b10e_read_i64(mut db, "PRAGMA secure_delete")? == 0
+        for (value, want) in [
+            ("on", 1i64), ("fast", 2i64), ("off", 0i64), ("FAST", 2i64), ("1", 1i64), ("2", 1i64), ("yes", 1i64),
+            ("bogus", 0i64), ("'fast'", 2i64), ("true", 1i64), ("-1", 0i64), ("0", 0i64),
+        ] {
+            std.test.assert_eq(value, b10e_read_i64(mut db, "PRAGMA secure_delete = $value")?, want)
+            std.test.assert_eq(value, b10e_read_i64(mut db, "PRAGMA main.secure_delete")?, want)
+        }
+        assert b10e_read_i64(mut db, "PRAGMA secure_delete(on)")? == 1
+    }
+}
+
+test "PRAGMA secure_delete can change inside a transaction, and applies from there" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/sd.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT); INSERT INTO t VALUES(1, 'before'), (2, 'kept'), (3, 'after')")?
+        let _ = db.exec("BEGIN; DELETE FROM t WHERE id = 1; PRAGMA secure_delete = on; DELETE FROM t WHERE id = 3; COMMIT")?
+        let image = std.sys.Fs.read("/sd.db") catch { std.sys.IoError { .. } => fail Error.Io }
+        assert pt_find_unique(image.view_of(), b"kept") is .Some
+        assert pt_find_unique(image.view_of(), b"before") is .Some
+        assert pt_find_unique(image.view_of(), b"after") is .None
+    }
+}
+
+test "PRAGMA secure_delete = fast clears rows and leaves freed pages alone" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/sd.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA secure_delete = fast; CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT)")?
+        let long = "on the leaf${std.text.repeat(".", 6000)}on an overflow page"
+        let _ = db.exec_params("INSERT INTO t VALUES(1, ?1), (2, 'kept')", [OwnedVal.text(long)])?
+        let _ = db.exec("DELETE FROM t WHERE id = 1")?
+        let image = std.sys.Fs.read("/sd.db") catch { std.sys.IoError { .. } => fail Error.Io }
+        assert pt_find_unique(image.view_of(), b"on the leaf") is .None
+        assert pt_find_unique(image.view_of(), b"on an overflow page") is .Some
+    }
+}

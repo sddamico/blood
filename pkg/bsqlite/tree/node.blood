@@ -446,6 +446,8 @@ priv trait NodeBytes {
     fn node_put_frags(mut io: Self, low: u64, v: u64) fails { Error }
     fn node_put_cell(mut io: Self, low: u64, at: u64, cell: [u8])
     fn node_shift(mut io: Self, low: u64, dst: u64, src: u64, n: u64) fails { Error }
+    /// Overwrite [at, at + n) with zeros.
+    fn node_clear(mut io: Self, low: u64, at: u64, n: u64)
 }
 
 impl NodeBytes for std.bytes.Bytes {
@@ -455,6 +457,7 @@ impl NodeBytes for std.bytes.Bytes {
     fn node_put_frags(mut io: std.bytes.Bytes, low: u64, v: u64) fails { Error } { ne_put_frags(mut io, v)? }
     fn node_put_cell(mut io: std.bytes.Bytes, low: u64, at: u64, cell: [u8]) { ne_place(mut io, low, at, cell) }
     fn node_shift(mut io: std.bytes.Bytes, low: u64, dst: u64, src: u64, n: u64) fails { Error } { ne_move(mut io, low, dst, src, n)? }
+    fn node_clear(mut io: std.bytes.Bytes, low: u64, at: u64, n: u64) { run_fill(mut io, at - low, n, 0) }
 }
 
 /// Mutable NodeBytes directly over one frame's slab at offset `base`.
@@ -467,6 +470,7 @@ impl NodeBytes for SlabBytes {
     fn node_put_frags(mut io: SlabBytes, low: u64, v: u64) fails { Error } { if io.base + low + 7 >= io.bytes.len() || v > MAX_FRAG_BYTES { fail Error.Corrupt }; io.bytes.set(io.base + low + 7, v.to_u8()) }
     fn node_put_cell(mut io: SlabBytes, low: u64, at: u64, cell: [u8]) { io.bytes.copy_from_slice(io.base + at, cell, 0, cell.len); for k in cell.len..4 { io.bytes.set(io.base + at + k, 0) } }
     fn node_shift(mut io: SlabBytes, low: u64, dst: u64, src: u64, n: u64) fails { Error } { io.bytes.copy_within(io.base + dst, io.base + src, n) }
+    fn node_clear(mut io: SlabBytes, low: u64, at: u64, n: u64) { run_fill(mut io.bytes, io.base + at, n, 0) }
 }
 
 /// The content start a header word spells; 0 means 65,536 on a full page.
@@ -557,8 +561,9 @@ priv fn node_free_at_least<S: NodeBytes>(io: S, page: [u8], low: u64, usable: u6
 
 /// SQLite's freeSpace: find the freeblock after start, absorb it when at most
 /// three fragment bytes separate them, absorb into the previous block the same
-/// way, then either raise the content start or link the new block.
-priv fn node_free_space<S: NodeBytes>(mut io: S, page: [u8], low: u64, usable: u64, start: u64, len: u64) fails { Error } {
+/// way, then either raise the content start or link the new block. .Cleared
+/// covers the fragments and block headers that were absorbed too.
+priv fn node_free_space<S: NodeBytes>(mut io: S, page: [u8], low: u64, usable: u64, start: u64, len: u64, freed: FreedCell) fails { Error } {
     let size = len
     let first = start
     let end = start + len
@@ -599,6 +604,7 @@ priv fn node_free_space<S: NodeBytes>(mut io: S, page: [u8], low: u64, usable: u
         io.node_put_frags(low, frags - nfrag)?
     }
     let content = node_content(io, page, low, usable)?
+    if freed is .Cleared { io.node_clear(low, first, end - first) }
     if first <= content {
         if first < content || link != low + 1 { fail Error.Corrupt }
         io.node_put16(low, usable, low + 1, after)?
@@ -610,12 +616,17 @@ priv fn node_free_space<S: NodeBytes>(mut io: S, page: [u8], low: u64, usable: u
     io.node_put16(low, usable, first + 2, size)?
 }
 
+/// Zero the cell area of a node that lost its last cell. Its freeblocks go with
+/// the list of them, but their headers would stay.
+priv fn node_clear_blocks<S: NodeBytes>(mut io: S, low: u64, usable: u64) { io.node_clear(low, low + 12, usable - low - 12) }
+
 /// SQLite's dropCell after freeSpace: later pointers shift down one place; the
 /// last cell's removal resets the header to an empty page.
-priv fn ne_drop_slot(mut img: std.bytes.Bytes, low: u64, usable: u64, width: u64, slot: u64) fails { Error } {
+priv fn ne_drop_slot(mut img: std.bytes.Bytes, low: u64, usable: u64, width: u64, slot: u64, freed: FreedCell) fails { Error } {
     let count = ne_count(img, low)?
     if slot >= count { fail Error.Corrupt }
     if count == 1 {
+        if freed is .Cleared { node_clear_blocks(mut img, low, usable) }
         for k in 1..5u64 { img.set(k, 0) }
         ne_put_frags(mut img, 0)?
         node_put_content(mut img, low, usable, usable)?
@@ -851,7 +862,7 @@ priv fn ne_diff(page: [u8], low: u64, usable: u64, mut out: Encoded) {
 /// the edited node cannot fit this page, so the caller balances instead.
 /// Caller owns the layout proof: either check_node or the closed snapshot and
 /// its private edits. Inspect only the slot being replaced.
-priv fn plan_node(page: [u8], id: PageId, g: Geometry, spec: TreeSpec, node: Node, edit: LocalEdit, cell: [u8], mut out: Encoded) -> bool fails { Error } {
+priv fn plan_node(page: [u8], id: PageId, g: Geometry, spec: TreeSpec, node: Node, edit: LocalEdit, cell: [u8], freed: FreedCell, mut out: Encoded) -> bool fails { Error } {
     out.bytes.clear()
     out.offsets.clear()
     out.ops.clear()
@@ -917,15 +928,15 @@ priv fn plan_node(page: [u8], id: PageId, g: Geometry, spec: TreeSpec, node: Nod
             return ne_swap(page, low, begin, cell, mut out)?
         }
     }
-    if sk_plan(page, low, usable, width, node, slot, begin, edit, cell, mut out)? is .Some(fits) { return fits }
+    if sk_plan(page, low, usable, width, node, slot, begin, edit, cell, freed, mut out)? is .Some(fits) { return fits }
     // Only a defragmenting allocation still needs the whole image.
     out.bytes.clear()
     out.ops.clear()
     out.bytes.push_bytes(page[low..usable])
     if drops {
         let (_, end, _) = ne_span(page[low..usable], low, begin, usable)?
-        node_free_space(mut out.bytes, b"", low, usable, begin, end - begin)?
-        ne_drop_slot(mut out.bytes, low, usable, width, slot)?
+        node_free_space(mut out.bytes, b"", low, usable, begin, end - begin, freed)?
+        ne_drop_slot(mut out.bytes, low, usable, width, slot, freed)?
     }
     if adds && !ne_insert_image(mut out.bytes, low, usable, node.kind, slot, cell)? { return ne_reject(mut out) }
     ne_diff(page, low, usable, mut out)
@@ -947,9 +958,16 @@ priv fn sk_byte(page: [u8], out: Encoded, at: u64) -> u8 {
     let i = out.ops.len()
     while i > 0 {
         i -= 1
-        if out.ops[i] is .Copy(dst, src, n) {
-            let d = dst.to_u64()
-            if at >= d && at < d + n.to_u64() { return out.bytes.byte(src.to_u64() + (at - d)) }
+        match out.ops[i] {
+            .Copy(dst, src, n) => {
+                let d = dst.to_u64()
+                if at >= d && at < d + n.to_u64() { return out.bytes.byte(src.to_u64() + (at - d)) }
+            }
+            .Fill(dst, n, x) => {
+                let d = dst.to_u64()
+                if at >= d && at < d + n.to_u64() { return x }
+            }
+            .Shift => {}
         }
     }
     page[at]
@@ -988,20 +1006,24 @@ impl NodeBytes for Encoded {
     fn node_shift(mut io: Encoded, low: u64, dst: u64, src: u64, n: u64) fails { Error } {
         io.ops.push(Op.Shift(dst.to_u32(), src.to_u32(), n.to_u32()))
     }
+    fn node_clear(mut io: Encoded, low: u64, at: u64, n: u64) {
+        io.ops.push(Op.Fill(at.to_u32(), n.to_u32(), 0))
+    }
 }
 
 /// Shared drop/alloc/shift engine over any NodeBytes (Encoded or SlabBytes).
 priv fn ne_apply<S: NodeBytes>(page: [u8], low: u64, usable: u64, width: u64, node: Node, slot: u64, begin: u64,
-                          old_len: u64, edit: LocalEdit, cell: [u8], mut out: S) -> Option<bool> fails { Error } {
+                          old_len: u64, edit: LocalEdit, cell: [u8], freed: FreedCell, mut out: S) -> Option<bool> fails { Error } {
     let adds = !(edit is .Remove)
     let drops = !(edit is .Insert)
     let count = node.count.to_u64()
     let left = count
     if drops {
-        node_free_space(mut out, page, low, usable, begin, old_len)?
+        node_free_space(mut out, page, low, usable, begin, old_len, freed)?
         left = count - 1
         if count == 1 {
             // dropCell of the last cell resets the header to an empty node.
+            if freed is .Cleared { node_clear_blocks(mut out, low, usable) }
             out.node_put16(low, usable, low + 1, 0)?
             out.node_put16(low, usable, low + 3, 0)?
             out.node_put_frags(low, 0)?
@@ -1032,9 +1054,9 @@ priv fn ne_apply<S: NodeBytes>(page: [u8], low: u64, usable: u64, width: u64, no
 }
 
 priv fn sk_plan(page: [u8], low: u64, usable: u64, width: u64, node: Node, slot: u64, begin: u64, edit: LocalEdit,
-           cell: [u8], mut out: Encoded) -> Option<bool> fails { Error } {
+           cell: [u8], freed: FreedCell, mut out: Encoded) -> Option<bool> fails { Error } {
     let old_len = if !(edit is .Insert) { ne_span(page[low..usable], low, begin, usable)?.1 - begin } else { 0u64 }
-    match ne_apply(page, low, usable, width, node, slot, begin, old_len, edit, cell, mut out)? {
+    match ne_apply(page, low, usable, width, node, slot, begin, old_len, edit, cell, freed, mut out)? {
         .Some(false) => .Some(ne_reject(mut out)),
         r => r,
     }
@@ -1060,10 +1082,12 @@ priv fn decode_plan_alloc(raw: u8) -> PlanAlloc fails { Error } {
 
 /// Pre-validated freeSpace writes produced by ne_check_free.
 /// size == 0 raises content start to `first`; size > 0 links a freeblock there.
+/// `clear` overwrites the bytes that become free with zeros first. The checks
+/// that make a plan leave it off, and whoever applies it sets it.
 @derive(Copy)
 priv struct FreePlan {
     pub link: u32, pub first: u32, pub after: u32, pub size: u32, pub frags: u8, pub write_frags: bool,
-    pub alloc_kind: u8 = 0,
+    pub alloc_kind: u8 = 0, pub clear: bool = false,
 }
 
 @inline

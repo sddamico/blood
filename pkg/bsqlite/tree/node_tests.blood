@@ -260,8 +260,8 @@ test "slab_check_remove_counted honors exact 2/3 quiet boundary, corrupt chains 
     // Applying the plan matches node_free_space + ne_drop_slot byte for byte (absorbs 2 frags + block A, raises content to 300).
     let ref_img = std.bytes.Bytes.new()
     ref_img.push_bytes(b.view_of())
-    node_free_space(mut ref_img, b"", 0, 512, 200, 20)?
-    ne_drop_slot(mut ref_img, 0, 512, 8, 0)?
+    node_free_space(mut ref_img, b"", 0, 512, 200, 20, .Kept)?
+    ne_drop_slot(mut ref_img, 0, 512, 8, 0, .Kept)?
     let got = std.bytes.Bytes.new()
     got.push_bytes(b.view_of())
     let .Some(plan) = fp else { assert false; return }
@@ -289,7 +289,10 @@ test "slab_check_remove_counted honors exact 2/3 quiet boundary, corrupt chains 
 }
 
 test "slab_check_edit and slab_apply Leaf payload match Raw cell_body across DirectGap, Swap and Remove" {
-    for (pid_raw, usable) in [(3u32, 512u64), (1u32, 512u64)] {
+    for (pid_raw, usable, freed) in [
+        (3u32, 512u64, FreedCell.Kept), (1u32, 512u64, FreedCell.Kept),
+        (3u32, 512u64, FreedCell.Cleared), (1u32, 512u64, FreedCell.Cleared),
+    ] {
         let g = geometry(usable, 0)?
         let pid = pg(pid_raw)
         let low = page_header_off(pid_raw)
@@ -316,7 +319,7 @@ test "slab_check_edit and slab_apply Leaf payload match Raw cell_body across Dir
             cell_body(.TableLeaf, .Some(rowid), payload.view_of(), .None, usable, mut cell)?
             let edit: LocalEdit = if n.count == 0 || pick < 4 { .Insert(if n.count == 0 { 0 } else { slot }) }
                 else if pick < 7 { .Remove(slot) } else { .Swap(slot) }
-            let want = fd_image(page.view_of(), low, usable, n, edit, cell.view_of(), mut img)?
+            let want = fd_image(page.view_of(), low, usable, n, edit, cell.view_of(), freed, mut img)?
             let sc = slab_check_edit(page.view_of(), pid, g, spec, n, edit, .Leaf(rowid), payload.view_of())?
             match sc {
                 .Noop => assert want && std.slice.cmp<u8>(page.view_of()[low..usable], img.view_of()) is .Equal,
@@ -329,8 +332,10 @@ test "slab_check_edit and slab_apply Leaf payload match Raw cell_body across Dir
                     assert std.slice.cmp<u8>(page.view_of()[low..usable], img.view_of()) is .Equal
                     hits_gap += 1
                 }
-                .Direct(begin, same_span, fp) => {
+                .Direct(begin, same_span, planned) => {
                     assert want
+                    let fp = planned
+                    fp.clear = freed is .Cleared
                     if edit is .Remove(s) {
                         slab_remove(mut page, 0, low, usable, ne_width(n.kind), n.count.to_u64(), s.to_u64(), fp)?
                         hits_rem += 1

@@ -253,6 +253,24 @@ priv struct ProofWork {
 @derive(Copy)
 priv struct IdleAppend { pub gen: Epoch, pub frames: u32, pub index: u64 }
 
+/// What PRAGMA secure_delete overwrites with zeros: nothing, freed cells and
+/// freed pages, or only the cells, whose page is written anyway.
+@derive(Copy, Eq)
+priv enum SecureDelete { Off, On, Fast }
+
+priv fn secure_delete_number(setting: SecureDelete) -> i64 {
+    match setting { .Off => 0, .On => 1, .Fast => 2 }
+}
+
+/// What happens to the bytes of a cell that leaves its page.
+@derive(Copy, Eq)
+priv enum FreedCell { Kept, Cleared }
+
+@inline
+priv fn freed_cell(p: Pager) -> FreedCell {
+    if p.secure_delete is .Off { .Kept } else { .Cleared }
+}
+
 pub struct Pager {
     // Only a stepped execution must cap every fully owned record. The
     // legacy streaming interfaces can still visit larger payloads.
@@ -290,6 +308,8 @@ pub struct Pager {
     /// Connection-local `PRAGMA trusted_schema` flag (SQLite default `true`).
     /// Enforced for non-INNOCUOUS `bm25()` in views, triggers, and `CHECK` constraints.
     priv trusted_schema: bool = true,
+    /// PRAGMA secure_delete.
+    priv secure_delete: SecureDelete = .Off,
     /// SipHash key inherited from the owning `Session` (or all-zero for bare pagers).
     priv hash_key: std.crypto.SipKey,
     /// Optional primary ABI status override recorded right before failing (e.g. READONLY = -8).

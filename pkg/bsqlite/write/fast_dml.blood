@@ -1026,7 +1026,8 @@ priv struct FastUpdate.IntShrinkPatch {
 /// private table-leaf cell approved by `slab_shrink_in_place_frags`, with
 /// a canonical 1-byte payload-length varint and a canonical rowid varint of
 /// any width. Produces the exact same
-/// page bytes as `tr_local_leaf_swap` taking `.SelfUnlink` without staging a
+/// page bytes as `tr_local_leaf_swap` taking `.SelfUnlink`, also with
+/// `PRAGMA secure_delete`, without staging a
 /// record copy or rewriting the unchanged rowid, prefix, or cell pointer.
 @inline(always) @overflow(wrap)
 priv fn shrink_int_cell_slot(mut p: Pager, leaf: PageId, ticket: Ticket, patch: FastUpdate.IntShrinkPatch) -> Ticket fails { Error } {
@@ -1057,6 +1058,9 @@ priv fn shrink_int_cell_slot(mut p: Pager, leaf: PageId, ticket: Ticket, patch: 
     }
     if tail_length != 0 {
         p.pool.slabs[slot_index].copy_within(value_offset + new_width, value_offset + old_width, tail_length)
+    }
+    if freed_cell(p) is .Cleared {
+        run_fill(mut p.pool.slabs[slot_index], value_offset + new_width + tail_length, old_width - new_width, 0)
     }
     commit_private_slot(mut p, slot_index, ticket, stamp)?
 }
