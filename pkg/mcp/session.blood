@@ -58,6 +58,10 @@ pub struct Session.Config {
     pub unhandled_requests: UnhandledRequestPolicy = .Reject
     /// Optional `capabilities.extensions` map advertised in `initialize` and `server/discover`.
     pub extensions: Option<JsonObject> = .None
+    /// Forwarded request methods that stay open to stream `Session.notify_call` notifications, such
+    /// as `events/stream`. They neither count toward `max_in_flight` nor are refused by it, so the
+    /// application bounds them itself.
+    pub stream_methods: Vec<str> = []
 }
 
 /// Creates a `Session.Config` with default limits and disabled optional notifications.
@@ -113,6 +117,9 @@ pub struct Prompt.Get {
 /// `Session.reply_error`.
 pub struct RawRequest {
     pub id: CallId
+    /// JSON-RPC id the client chose, for extensions that echo it on the wire, such as in
+    /// `_meta["io.modelcontextprotocol/subscriptionId"]`.
+    pub request_id: jsonrpc.Id
     pub method: str
     /// Compact `params` object when present on the request.
     pub params: Option<JsonObject>
@@ -200,10 +207,18 @@ priv enum MetaError {
     UnsupportedVersion { requested: str }
 }
 
+/// Whether a pending call takes up one of `Session.Config.max_in_flight`.
+@derive(Copy, Eq, Show)
+priv enum InFlightLimit {
+    Counted
+    Exempt
+}
+
 priv struct PendingCall {
     priv id: CallId
     priv rpc_id: jsonrpc.Id
     priv kind: PendingCall.Kind
+    priv limit: InFlightLimit
     priv version: Version
     priv log_level: Option<LogLevel>
     priv progress_token: Option<Progress.Token>
@@ -298,7 +313,8 @@ pub fn Session.phase(s: Session) -> view Phase from { s } {
     s.phase
 }
 
-/// Returns the number of currently pending, unreplied application requests.
+/// Returns the number of currently pending, unreplied application requests, including open
+/// `Session.Config.stream_methods`.
 pub fn Session.in_flight_len(s: Session) -> u64 {
     s.pending.len()
 }
@@ -1038,11 +1054,23 @@ priv fn dispatch_shared_request(
                 },
                 .None => .None,
             }
-            let .Some(call_id) = register_pending(mut s, move id, .Raw, version, meta) else {
+            let request_id = id.clone()
+            let limit: InFlightLimit = if s.config.stream_methods.contains(method) {
+                .Exempt
+            } else {
+                .Counted
+            }
+            let .Some(call_id) = register_pending(mut s, move id, .Raw, version, meta, limit) else {
                 return .None
             }
             .Some(.Request {
-                request: RawRequest { id: call_id, method: method.clone(), params, meta },
+                request: RawRequest {
+                    id: call_id,
+                    request_id,
+                    method: method.clone(),
+                    params,
+                    meta,
+                },
             })
         }
     }
@@ -1640,14 +1668,23 @@ priv fn find_pending_call(s: Session, id: CallId) -> Option<u64> {
     .None
 }
 
+priv fn counted_pending(s: Session) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.pending.len() {
+        if s.pending[i].limit is .Counted { n += 1 }
+    }
+    n
+}
+
 priv fn register_pending(
     mut s: Session,
     move rpc_id: jsonrpc.Id,
     kind: PendingCall.Kind,
     version: Version,
     meta: RequestMetadata,
+    limit: InFlightLimit = .Counted,
 ) -> Option<CallId> {
-    if s.pending.len() >= s.config.max_in_flight {
+    if limit is .Counted && counted_pending(s) >= s.config.max_in_flight {
         push_immediate_error(
             mut s,
             rpc_id,
@@ -1661,6 +1698,7 @@ priv fn register_pending(
         id,
         rpc_id,
         kind,
+        limit,
         version,
         log_level: meta.log_level,
         progress_token: meta.progress_token.clone(),
