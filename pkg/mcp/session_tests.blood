@@ -1851,6 +1851,32 @@ test "unhandled request forwarding, extensions capability, reply_raw, and notify
     assert rnf.code == ERROR_RESOURCE_NOT_FOUND && rnf.message == "ambiguous prefix"
 }
 
+test "stream_methods stay open outside max_in_flight and carry the client's request id" {
+    let cfg = Session.Config {
+        max_in_flight: 1,
+        unhandled_requests: .Forward,
+        stream_methods: ["events/stream"],
+        ..Session.Config.new("srv", "1.0")
+    }
+    let s = Session.new(move cfg, Catalog.new()?)?
+
+    let .Some(.Request(first)) = s.feed(modern_req("\"sub-1\"", "events/stream", "", "")) else {
+        assert false
+        return
+    }
+    assert first.request_id == jsonrpc.Id.Str("sub-1")
+    let .Some(.Request(list)) = s.feed(modern_req("2", "events/list", "", "")) else {
+        assert false
+        return
+    }
+    expect_feed_error(mut s, modern_req("3", "events/list", "", ""), jsonrpc.ERR_INTERNAL_ERROR)?
+    // The limit is reached, and a stream still opens.
+    assert s.feed(modern_req("4", "events/stream", "", "")) is .Some(.Request(_))
+
+    assert s.reply_raw(list.id, JsonObject.parse("{}")?) == .Queued
+    assert s.feed(modern_req("5", "events/list", "", "")) is .Some(.Request(_))
+}
+
 test "Session.reply_resource_contents overrides cache policy and keeps CallId on negative ttl" {
     let config = Session.Config {
         cache: CachePolicy { ttl: .Some(std.time.seconds(30)), scope: .Public },

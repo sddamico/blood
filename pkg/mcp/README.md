@@ -111,8 +111,10 @@ the client keeps stdin open.
   tasks, `sampling`, and `roots` (deprecated in `2026-07-28`, SEP-2577).
 - **Extension-agnostic core:** extensions (such as Events, Tasks, Skills, and Apps) live outside
   `pkg/mcp` and compose over `Session.Config.extensions`, `UnhandledRequestPolicy.Forward` +
-  `Event.Request`, `Session.reply_raw` (with open `result_type`), `Session.notify_call`, and
-  lossless `_meta` / `client_capabilities`.
+  `Event.Request` (with the client's JSON-RPC `request_id`, for `subscriptionId`),
+  `Session.reply_raw` (with open `result_type`), `Session.notify_call`, and lossless `_meta` /
+  `client_capabilities`. Requests for `Session.Config.stream_methods` stay open without counting
+  toward `max_in_flight`.
 - **Duplicate JSON keys:** follows `std.json` (last-key-wins for `DocNode.get`, `Value.get_view`,
   and `prompts/get` `arguments`), while `pkg/jsonrpc` rejects duplicate envelope fields and
   `@derive(std.Json)` rejects duplicate struct fields. Raw `JsonObject`/`JsonValue`/`Schema` bytes
